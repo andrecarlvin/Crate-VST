@@ -1,0 +1,29 @@
+"""Stand-in for archive.org and Discogs, so the digging code can be tested offline. Usage: mock_server.py PORT track.mp3"""
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse, parse_qs
+mp3 = open(sys.argv[2], 'rb').read()
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send(self, body, code=200, kind='application/json'):
+        b = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code); self.send_header('Content-Type', kind); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path == '/advancedsearch.php':
+            assert 'subject:("Funk")' in q['q'][0] and '1970 TO 1979' in q['q'][0], q
+            cc = 'https://creativecommons.org/licenses/'
+            d = lambda i, l: {'identifier': i, 'title': 'Night Bus', 'creator': ['Mock Band'], 'year': '1974', 'licenseurl': l, 'subject': ['funk', 'soul'], 'downloads': 40}
+            return self.send({'response': {'numFound': 4, 'docs': [d('a1', cc+'by/4.0/'), d('a2', cc+'by-nc/4.0/'), d('a3', 'https://creativecommons.org/publicdomain/mark/1.0/'), d('a4', cc+'by-nd/3.0/')]}})
+        if u.path.startswith('/metadata/'):
+            return self.send({'files': [{'name': 'cover.jpg'}, {'name': 'side one/01 night bus & more.mp3', 'length': '60.0', 'size': str(len(mp3)), 'title': 'Night Bus'}]})
+        if u.path.startswith('/download/'):
+            assert self.path.endswith('/side%20one/01%20night%20bus%20%26%20more.mp3'), self.path
+            return self.send(mp3, 200, 'audio/mpeg')
+        if self.headers.get('Authorization') != 'Discogs token=abc': return self.send({'message': 'no'}, 401)
+        if u.path == '/database/search':
+            r = lambda i, h: {'id': i, 'title': 'Test Artist - Album %d' % i, 'year': '1974', 'country': 'Brazil', 'style': ['Funk'], 'uri': '/release/%d' % i, 'community': {'have': h, 'want': 5}}
+            return self.send({'pagination': {'pages': 1}, 'results': [r(1, 12), r(2, 4000)]})
+        if u.path.startswith('/releases/'): return self.send({'videos': [{'uri': 'https://example.com/v'}]})
+        self.send({}, 404)
+HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
