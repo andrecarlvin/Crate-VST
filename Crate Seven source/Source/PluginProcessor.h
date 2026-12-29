@@ -3,6 +3,7 @@
 #include "Song.h"
 #include "Dsp.h"
 #include "Digger.h"
+#include "YouTube.h"
 #include "Exporter.h"
 #include "HqStems.h"
 #include <atomic>
@@ -29,7 +30,7 @@ private:
 };
 
 constexpr int kSteps = 16;
-enum class DigSource { FreeAudio = 0, Discogs, Folder };
+enum class DigSource { FreeAudio = 0, Discogs, Folder, YouTube };
 
 class CrateSevenProcessor : public juce::AudioProcessor, private juce::Timer
 {
@@ -59,6 +60,7 @@ public:
     void loadRecord (const RecordInfo&, bool addToHistory = true);
     void loadFile (const juce::File&);
     void dig (DigSource, const DigFilter&);
+    void grabYouTube (const juce::String& linkOrWords);         // a link loads at once, words fill the results list
     void openResult (const RecordInfo&);
     void findFreeAudio (const RecordInfo&);
     void previousRecord(); void nextInHistory();
@@ -73,9 +75,13 @@ public:
     void newChop (int pad); void newChops();
     void scaleLengths (double factor); void rescaleTempo (double factor);
     juce::Array<RecordInfo> results() const { const juce::ScopedLock l (lock); return resultList; }
+    juce::Array<RecordInfo> songs() const { const juce::ScopedLock l (lock); return songList; }        // the songs on the Discogs record that is open
+    void closeSongs() { { const juce::ScopedLock l (lock); songList.clear(); } ++version; }
+    juce::String discogsBase { "https://api.discogs.com" };                                          // the tests point this at a stand-in
     RecordInfo lead() const { const juce::ScopedLock l (lock); return leadRecord; }
     juce::String status() const { const juce::ScopedLock l (lock); return statusText; }
     bool statusIsError() const { return statusError; }
+    std::atomic<float> neuralProgress { 0.0f };                 // 0..1 while studio stems are being made
     std::atomic<float> progress { -1.0f };                      // -1 = idle
     std::atomic<int> version { 0 };                             // bumped whenever a snapshot changes
     std::atomic<bool> busy { false }, neuralBusy { false };
@@ -83,7 +89,9 @@ public:
     std::array<std::atomic<float>, kPads> padPlay;              // 0..1 play position, -1 = silent
     std::atomic<int> selected { 0 };
     double targetBpm() const;                                   // tempo pads are rendered at
-    std::array<float, kStems> stemGains() const;
+    std::array<float, kStems> stemGains() const;                // what is heard: mute always wins, then solo, then level
+    static float unsplitGain (const std::array<float, kStems>&);// before the stems are ready, a mix with anything muted stays silent
+    void remakeStems();                                         // after the stem settings change
 
     // ---- playing
     juce::MidiKeyboardState keys;
@@ -120,6 +128,7 @@ private:
     void splitJob (std::shared_ptr<const Song>, int id);
     void publish (SongPtr);
     void addHistory (const RecordInfo&);
+    void loadSong (const RecordInfo&);
     void loadPrefs();
     bool cancelled (int id) const { return id != jobId.load() || quitting; }
     bool digCancelled (int id) const { return id != digId.load() || quitting; }
@@ -129,10 +138,10 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
 
     juce::CriticalSection lock, takeLock;
-    SongPtr songPtr; Pads padSpecs; juce::Array<RecordInfo> resultList; RecordInfo leadRecord; juce::String statusText { "Dig for a record, or drop a song here." }; std::atomic<bool> statusError { false };
+    SongPtr songPtr; Pads padSpecs; juce::Array<RecordInfo> resultList, songList; RecordInfo leadRecord; juce::String statusText { "Dig for a record, or drop a song here." }; std::atomic<bool> statusError { false };
     std::array<RenderedPtr, kPads> latestKit;
     juce::Array<RecordInfo> history; int historyPos = -1;
-    std::atomic<int> jobId { 0 }, digId { 0 }; std::atomic<bool> quitting { false };
+    std::atomic<int> jobId { 0 }, digId { 0 }; std::atomic<bool> quitting { false }, fetching { false };
     double tempoScale = 1;
     std::vector<NoteEvent> take;
 

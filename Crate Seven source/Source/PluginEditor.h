@@ -46,7 +46,10 @@ struct DragChip : juce::Component, juce::SettableTooltipClient
 
 struct Switch : juce::TextButton
 {
-    Switch (juce::AudioProcessorValueTreeState& s, const juce::String& id, const juce::String& n, const juce::String& tip) : juce::TextButton (n) { setClickingTogglesState (true); setTooltip (tip); att = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (s, id, *this); setWantsKeyboardFocus (false); }
+    Switch (juce::AudioProcessorValueTreeState& s, const juce::String& id, const juce::String& n, const juce::String& tip) : juce::TextButton (n), value (*s.getParameter (id)) { setClickingTogglesState (true); setTooltip (tip); att = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (s, id, *this); setWantsKeyboardFocus (false); }
+    // Automation changes the value before the button; a real click changes the button first.
+    void clicked() override { byUser = (value.getValue() > 0.5f) != getToggleState(); }
+    juce::RangedAudioParameter& value; bool byUser = false;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> att;
 };
 struct Knob : juce::Slider
@@ -89,25 +92,27 @@ struct SeqView : juce::Component
 struct StemRow : juce::Component
 {
     StemRow (CrateSevenEditor&, int); void paint (juce::Graphics&) override; void resized() override;
-    int index; Switch mute, solo; Knob level;
+    void refresh (float heard);
+    int index; float shown = -1; Switch mute, solo; Knob level;
 };
 
 struct DigPanel : juce::Component, juce::ListBoxModel
 {
     explicit DigPanel (CrateSevenEditor&);
-    void paint (juce::Graphics&) override; void resized() override; void refresh(); void updateSource (int);
+    void paint (juce::Graphics&) override; void resized() override; void refresh(); void updateSource (int); bool needsToken() const;
     int getNumRows() override { return rows.size(); } void paintListBoxItem (int, juce::Graphics&, int, int, bool) override; void listBoxItemClicked (int, const juce::MouseEvent&) override;
     DigFilter filter() const; void digNow();
-    CrateSevenEditor& ed; int source = 0; bool showKept = false; juce::Array<RecordInfo> rows;
-    juce::TextButton src[3] { juce::TextButton ("Free audio"), juce::TextButton ("Discogs"), juce::TextButton ("My folder") }, next { "Next record" }, tabFound { "Found" }, tabKept { "Kept" }, choose { "Choose folder" };
-    juce::ComboBox style, country, from, to, rarity; juce::ListBox list { {}, this }; std::unique_ptr<juce::FileChooser> chooser;
+    CrateSevenEditor& ed; int source = 0; bool showKept = false; juce::String typed[2];     // what is in the box for Discogs, and for YouTube
+    juce::Array<RecordInfo> rows;
+    juce::TextButton src[4] { juce::TextButton ("Free audio"), juce::TextButton ("Discogs"), juce::TextButton ("My folder"), juce::TextButton ("YouTube") }, paste { "Paste link and grab" }, next { "Next record" }, tabFound { "Found" }, tabKept { "Kept" }, back { "Back to records" }, choose { "Choose folder" };
+    juce::TextEditor query; juce::ComboBox style, country, from, to, rarity; juce::ListBox list { {}, this }; std::unique_ptr<juce::FileChooser> chooser;
 };
 
 struct SettingsPanel : juce::Component
 {
     explicit SettingsPanel (CrateSevenEditor&); void paint (juce::Graphics&) override; void resized() override; void save();
     CrateSevenEditor& ed; juce::TextEditor token; juce::HyperlinkButton tokenLink { "Get a free token from Discogs", juce::URL ("https://www.discogs.com/settings/developers") };
-    juce::ToggleButton safe { "Free audio: only records you may sample commercially" }, neural { "Use studio stems (Demucs) when installed" }, tidy { "Tidy my pad performance to 1/16 notes when dragging it out" }; juce::TextButton close { "Done" }, folder { "Open exports folder" };
+    juce::ToggleButton safe { "Free audio: only records you may sample commercially" }, neural { "Use studio stems (Demucs) when installed" }, best { "Extra accurate studio stems (about 4 times slower)" }, tidy { "Tidy my pad performance to 1/16 notes when dragging it out" }; juce::TextButton close { "Done" }, folder { "Open exports folder" };
 };
 
 struct MainView : juce::Component
@@ -118,7 +123,7 @@ struct MainView : juce::Component
     juce::TextButton prev { "Back" }, fwd { "Forward" }, keep { "Keep" }, link { "Record page" }, video { "Listen" }, findFree { "Find free audio" }, half { "/2" }, twice { "x2" }, shorter { "Shorter" }, longer { "Longer" }, fresh { "New chops" }, pagePads { "Pads" }, pageSeq { "Sequencer" }, gear { "Settings" }, play { "Play" }, clear { "Clear" };
     Switch sync, tape, loop, gate, choke, keysMode, lockStems, seqOn; Knob bpm, pitch, tilt, gain; Picker keylock, launch, seqRate;
     DragChip take, sequence, allPads, padStems, songStems; juce::TextButton saveAll { "Save all" }; bool kept = false, seqPage = false;
-    juce::Rectangle<int> card, tempoBox, keyBox, pitchBox;
+    juce::Rectangle<int> card, tempoBox, keyBox, pitchBox, stemBadge;
     void setPage (bool); void updateExtras();
 };
 

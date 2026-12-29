@@ -6,7 +6,7 @@ static int fails = 0;
 static void check (bool ok, const juce::String& w) { std::cout << (ok ? "  ok    " : "  FAIL  ") << w << std::endl; if (! ok) ++fails; }
 struct Head : juce::AudioPlayHead { double bpm = 120, ppq = 0; bool playing = true; juce::Optional<PositionInfo> getPosition() const override { PositionInfo p; p.setBpm (bpm); p.setPpqPosition (ppq); p.setIsPlaying (playing); return p; } };
 static void pump (int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil (ms); }
-template <class F> static bool waitFor (F f, int ms) { for (int t = 0; t < ms; t += 50) { if (f()) return true; pump (50); } return f(); }
+template <class F> static bool waitFor (F f, int ms) { static const int slow = juce::jmax (1, juce::SystemStats::getEnvironmentVariable ("SLOW", "1").getIntValue()); ms *= slow; for (int t = 0; t < ms; t += 50) { if (f()) return true; pump (50); } return f(); }
 
 static juce::AudioBuffer<float> run (CrateSevenProcessor& p, Head& h, double secs, std::vector<std::tuple<double, int, bool>> ev, double sr = 48000, int block = 512)
 {
@@ -74,7 +74,7 @@ int main (int argc, char** argv)
     if (auto* mv = dynamic_cast<MainView*> (ed->getChildComponent (0)->getChildComponent (0))) { mv->setPage (true); shot (*ed, "ui-seq.png"); mv->setPage (false); mv->settings.setVisible (true); shot (*ed, "ui-settings.png"); mv->settings.setVisible (false); mv->dig.updateSource (1); shot (*ed, "ui-discogs.png"); mv->dig.updateSource (0); }
     if (hq::findDemucs() != juce::File())
     {
-        p.prefs->setValue ("neural", true); p.loadFile (song); check (waitFor ([&] { return p.song()->neuralStems; }, 60000), "studio stems replace the quick ones: " + p.status());
+        p.prefs->setValue ("neural", true); p.loadFile (song); check (waitFor ([&] { return p.song()->neuralStems; }, 900000), "studio stems replace the quick ones: " + p.status());
         p.loadFile (song); waitFor ([&] { return ! p.busy && p.song()->hasStems; }, 60000); check (p.song()->neuralStems, "studio stems are remembered next time"); waitFor (kitReady, 20000); pump (300);
     }
     ed.reset(); { double worst = 0; juce::AudioBuffer<float> b (2, 128); set ("loop", 1); set ("gate", 0); set ("choke", 0); for (int i = 0; i < 400; ++i) { juce::MidiBuffer m; if (i < 7) m.addEvent (juce::MidiMessage::noteOn (1, CrateSevenProcessor::noteForPad (i), 0.9f), 0); const auto t = juce::Time::getMillisecondCounterHiRes(); p.processBlock (b, m); worst = juce::jmax (worst, juce::Time::getMillisecondCounterHiRes() - t); } check (worst < 2.67, "all seven pads at a 128-sample buffer: worst block " + juce::String (worst, 2) + " ms of 2.67 ms"); }

@@ -22,7 +22,7 @@ APVTS::ParameterLayout CrateSevenProcessor::layout()
     for (int i = 0; i < kStems; ++i)
     {
         const juce::String n (stemName (i));
-        f (levelIds[i], (n + " level").toRawUTF8(), 0, 1.5f, 0.01f, 1, ""); b (muteIds[i], (n + " mute").toRawUTF8(), false); b (soloIds[i], (n + " solo").toRawUTF8(), false);
+        f (levelIds[i], (n + " level").toRawUTF8(), 0, 2.0f, 0.01f, 1, ""); b (muteIds[i], (n + " mute").toRawUTF8(), false); b (soloIds[i], (n + " solo").toRawUTF8(), false);
     }
     return l;
 }
@@ -81,8 +81,13 @@ std::array<float, kStems> CrateSevenProcessor::stemGains() const
 {
     std::array<float, kStems> g {}; bool solo = false;
     for (auto* s : soloIds) solo |= param (s) > 0.5f;
-    for (int i = 0; i < kStems; ++i) g[(size_t) i] = (solo ? param (soloIds[i]) > 0.5f : param (muteIds[i]) < 0.5f) ? param (levelIds[i]) : 0.0f;
+    for (int i = 0; i < kStems; ++i) g[(size_t) i] = param (muteIds[i]) < 0.5f && (! solo || param (soloIds[i]) > 0.5f) ? param (levelIds[i]) : 0.0f;
     return g;
+}
+
+float CrateSevenProcessor::unsplitGain (const std::array<float, kStems>& g)
+{
+    float sum = 0; for (auto x : g) { if (x <= 0) return 0; sum += x; } return sum / (float) kStems;
 }
 
 void CrateSevenProcessor::renderVoices (juce::AudioBuffer<float>& out, int start, int n)
@@ -94,7 +99,8 @@ void CrateSevenProcessor::renderVoices (juce::AudioBuffer<float>& out, int start
     {
         if (! v.on) continue;
         const auto& r = *v.pad; const int parts = r.split ? kStems : 1, L = r.length, F = juce::jmin (r.tail, 512); std::array<float, kStems> target {};
-        for (int k = 0; k < parts; ++k) target[(size_t) k] = r.split ? (((padMask[(size_t) v.index].load() >> k) & 1) ? global[(size_t) k] : 0.0f) : 1.0f;
+        for (int k = 0; k < kStems; ++k) target[(size_t) k] = ((padMask[(size_t) v.index].load() >> k) & 1) ? global[(size_t) k] : 0.0f;
+        if (! r.split) target[0] = unsplitGain (global);          // a pad's own stem choice waits for the split
         if (v.fresh) { v.gain = target; v.fresh = false; }
         const float* src[kStems][2]; for (int k = 0; k < parts; ++k) for (int c = 0; c < 2; ++c) src[k][c] = r.stem[(size_t) k].getReadPointer (c);
         const float g = v.vel * padGain[(size_t) v.index].load(); const int size = r.stem[0].getNumSamples();
@@ -318,14 +324,23 @@ void CrateSevenProcessor::loadRecord (const RecordInfo& r, bool add)
     const int id = ++jobId; ++digId; if (add) addHistory (r);
     { const juce::ScopedLock l (lock); leadRecord = {}; }
     if (param ("lockStems") < 0.5f) for (int i = 0; i < kStems; ++i) for (auto* p : { muteIds[i], soloIds[i] }) if (param (p) > 0.5f) apvts.getParameter (p)->setValueNotifyingHost (0);
-    busy = true; loader.post ([this, r, id] { loadJob (r, id, nullptr, 1.0); });
+    busy = true; fetching = true; loader.post ([this, r, id] { loadJob (r, id, nullptr, 1.0); });
 }
 
 void CrateSevenProcessor::loadJob (RecordInfo r, int id, std::shared_ptr<Pads> restore, double scale)
 {
     if (cancelled (id)) return;
-    struct Done { CrateSevenProcessor& p; int id; ~Done() { if (id == p.jobId.load()) { p.busy = false; p.progress = -1; ++p.version; } } } done { *this, id };
-    Digger digger; busy = true; juce::String e; juce::Random rnd (juce::Time::currentTimeMillis());
+    struct Done { CrateSevenProcessor& p; int id; ~Done() { if (id == p.jobId.load()) { p.busy = false; p.fetching = false; p.progress = -1; ++p.version; } } } done { *this, id };
+    const auto asked = r.id; Digger digger; busy = true; juce::String e; juce::Random rnd (juce::Time::currentTimeMillis());
+    if (! r.file.existsAsFile() && r.source == "YouTube")
+    {
+        setStatus ("Grabbing from YouTube"); progress = 0;
+        auto tries = r.videos; if (tries.isEmpty()) { VideoRef v; v.id = r.id; tries.add (v); }
+        bool ok = false;                                                 // a match can turn out to be blocked or gone, so go on to the next
+        for (auto& v : tries) { r.id = v.id; e.clear(); progress = 0; ok = yt::grab (r, exporter::folder().getChildFile ("Records"), e, [&] (float p) { progress = p; return ! cancelled (id); }, v.details); if (ok || cancelled (id)) break; }
+        if (cancelled (id)) return; if (! ok) { setStatus (e, true); return; }
+        r.videoUrl = yt::pageFor (r.id); r.videos.clear();
+    }
     if (! r.file.existsAsFile())
     {
         if (r.source != "Internet Archive") { setStatus (r.file == juce::File() ? "No audio for that record yet. Drop your copy here." : "Can't find " + r.file.getFileName() + ". Drop it here to reconnect it.", true); return; }
@@ -341,8 +356,8 @@ void CrateSevenProcessor::loadJob (RecordInfo r, int id, std::shared_ptr<Pads> r
     const auto chops = restore ? *restore : dsp7::autoChop (*an, rnd);
     {
         const juce::ScopedLock l (lock); if (cancelled (id)) return;
-        songPtr = s; padSpecs = chops; tempoScale = scale;
-        const int h = historyPos; if (h >= 0 && h < history.size() && history[h].id == r.id) history.set (h, r);
+        songPtr = s; padSpecs = chops; tempoScale = scale; fetching = false;
+        const int h = historyPos; if (h >= 0 && h < history.size() && history[h].id == asked) history.set (h, r);
     }
     ++version; renderWake.signal(); splitJob (s, id);
 }
@@ -350,27 +365,63 @@ void CrateSevenProcessor::loadJob (RecordInfo r, int id, std::shared_ptr<Pads> r
 void CrateSevenProcessor::splitJob (std::shared_ptr<const Song> s, int id)
 {
     const auto key = juce::String::toHexString ((s->info.file.getFullPathName() + juce::String (s->info.file.getSize()) + juce::String (s->frames())).hashCode64());
-    auto with = [s] (std::array<PcmPtr, kStems> st, bool neural) { auto n = std::make_shared<Song> (*s); n->stems = st; n->hasStems = true; n->neuralStems = neural; return n; };
+    const bool best = prefs->getBoolValue ("stemsBest", false), wantNeural = prefs->getBoolValue ("neural", true);
+    auto with = [s] (std::array<PcmPtr, kStems> st, bool neural, bool finest) { auto n = std::make_shared<Song> (*s); n->stems = st; n->hasStems = true; n->neuralStems = neural; n->bestStems = finest; return n; };
     std::array<PcmPtr, kStems> st;
     // The tempo may have been corrected meanwhile, so keep the current analysis.
     auto put = [&, id] (std::shared_ptr<Song> n) { { const juce::ScopedLock l (lock); if (cancelled (id)) return; if (songPtr) n->an = songPtr->an; songPtr = n; } ++version; renderWake.signal(); };
-    if (hq::loadCached (key, s->frames(), st)) { put (with (st, true)); setStatus ("Ready"); return; }
-    setStatus ("Splitting stems"); progress = 0;
-    if (! dsp7::quickStems (*s->full, st, [&] (float p) { progress = p; return ! cancelled (id); })) return;
-    put (with (st, false));
-    const auto demucs = hq::findDemucs();
-    if (demucs == juce::File() || ! prefs->getBoolValue ("neural", true)) { setStatus ("Ready"); return; }
-    setStatus ("Playable now. Making studio stems in the background.");
-    splitter.post ([this, s, id, key, demucs, with]
+    if (hq::loadCached (key, best, s->frames(), st)) { put (with (st, true, best)); setStatus ("Ready, with studio stems"); return; }
+    const auto demucs = hq::findDemucs(); const bool studio = demucs != juce::File() && wantNeural;
+    if (studio)      // started before the quick stems, because it takes a few seconds to warm up
     {
-        if (cancelled (id)) return;
-        neuralBusy = true; ++version; std::array<PcmPtr, kStems> n; juce::String e;
-        const bool ok = hq::separate (demucs, *s->full, key, n, e, [&] { return cancelled (id); });
-        neuralBusy = false;
-        if (ok) { auto ns = with (n, true); { const juce::ScopedLock l (lock); if (cancelled (id)) return; if (songPtr) ns->an = songPtr->an; songPtr = ns; } renderWake.signal(); setStatus ("Ready, with studio stems"); }
-        else if (! cancelled (id)) setStatus (e, true);
-        ++version;
-    });
+        // What the pads play comes first, with a little room around it.
+        hq::Spans spans; for (auto& p : pads()) spans.push_back ({ juce::jlimit (0, s->frames(), (int) ((s->an->timeOfBeat (p.startBeat) - 0.5) * kSongSR)), juce::jlimit (0, s->frames(), (int) ((s->an->timeOfBeat (p.startBeat + p.beats) + 0.5) * kSongSR)) });
+        std::sort (spans.begin(), spans.end()); hq::Spans first; for (auto& p : spans) { if (p.second <= p.first) continue; if (! first.empty() && p.first <= first.back().second) first.back().second = juce::jmax (first.back().second, p.second); else first.push_back (p); }
+        splitter.post ([this, s, id, key, demucs, with, best, first]
+        {
+            if (cancelled (id)) return;
+            auto swapIn = [&] (std::shared_ptr<Song> n) { { const juce::ScopedLock l (lock); if (cancelled (id)) return false; if (songPtr) n->an = songPtr->an; songPtr = n; } ++version; renderWake.signal(); return true; };
+            std::array<PcmPtr, kStems> n; juce::String e; if (hq::loadCached (key, best, s->frames(), n)) { if (swapIn (with (n, true, best))) setStatus ("Ready, with studio stems"); return; }
+            neuralProgress = 0; neuralBusy = true; ++version;
+            const bool ok = hq::separate (demucs, *s->full, best, n, e, [&] (float f) { neuralProgress = f; return ! cancelled (id); }, first, [&] (const std::array<PcmPtr, kStems>& pieces)
+            {
+                const auto now = song(); if (cancelled (id) || ! now || ! now->hasStems) return;
+                auto part = std::make_shared<Song> (*now); part->ready.clear(); part->readyQuality = best ? 3 : 2;
+                for (auto& [from, to] : first) part->ready.push_back ({ from / kSongSR, to / kSongSR });
+                for (size_t k = 0; k < kStems; ++k)
+                {
+                    auto p = std::make_shared<Pcm> (*now->stems[k]); const int16_t* in = pieces[k]->d.data(); constexpr int fade = 441;
+                    for (auto& [from, to] : first) for (int i = from; i < to; ++i, in += 2)
+                    {
+                        const float g = juce::jmin (1.0f, (float) juce::jmin (i - from, to - i) / (float) fade);      // no click where the two meet
+                        for (int c = 0; c < 2; ++c) { auto& x = p->d[(size_t) i * 2 + (size_t) c]; x = (int16_t) juce::roundToInt (x + g * (in[c] - x)); }
+                    }
+                    part->stems[k] = p;
+                }
+                if (swapIn (part)) setStatus ("Studio stems are on your pads. Finishing the rest of the song.");
+            });
+            neuralBusy = false;
+            if (ok) { if (swapIn (with (n, true, best))) { setStatus ("Ready, with studio stems"); hq::saveCached (key, best, n); } }
+            else if (! cancelled (id)) setStatus (e, true);
+            ++version;
+        });
+    }
+    if (best && hq::loadCached (key, false, s->frames(), st)) put (with (st, true, false));      // good stems now, finer ones shortly
+    else if (! s->hasStems)
+    {
+        setStatus ("Splitting stems"); progress = 0;
+        if (! dsp7::quickStems (*s->full, st, [&] (float p) { progress = p; return ! cancelled (id); })) return;
+        { const juce::ScopedLock l (lock); if (songPtr && songPtr->neuralStems && songPtr->full == s->full) return; }      // the studio ones got there first
+        put (with (st, false, false));
+    }
+    setStatus (studio ? "Playable now. Making studio stems in the background." : "Ready");
+}
+
+void CrateSevenProcessor::remakeStems()
+{
+    const auto s = song(); if (! s || ! s->hasStems || busy) return;
+    const int id = ++jobId; busy = true;
+    loader.post ([this, s, id] { if (cancelled (id)) return; splitJob (s, id); if (id == jobId.load()) { busy = false; progress = -1; ++version; } });
 }
 
 void CrateSevenProcessor::dig (DigSource src, const DigFilter& f)
@@ -380,21 +431,22 @@ void CrateSevenProcessor::dig (DigSource src, const DigFilter& f)
     setStatus (src == DigSource::FreeAudio ? "Digging the Internet Archive" : src == DigSource::Discogs ? "Digging Discogs" : "Digging your folder");
     digThread.post ([this, id, src, f, folder, token]
     {
-        Digger digger; digger.discogsToken = token;
+        Digger digger; digger.discogsToken = token; digger.discogsBase = discogsBase;
         if (digCancelled (id)) return;
         juce::String e; juce::Random rnd (juce::Time::currentTimeMillis()); juce::Array<RecordInfo> list;
         if (src == DigSource::FreeAudio) list = digger.searchArchive (f, e, rnd);
         else if (src == DigSource::Discogs) list = digger.searchDiscogs (f, e, rnd);
         else { if (juce::File::isAbsolutePath (folder)) list = Digger::scanFolder (juce::File (folder), rnd); if (list.isEmpty()) e = folder.isEmpty() ? "Choose a folder of music first." : "No audio files in that folder."; }
         if (digCancelled (id)) return;
-        { const juce::ScopedLock l (lock); if (! list.isEmpty()) resultList = list; }
+        { const juce::ScopedLock l (lock); if (! list.isEmpty()) { resultList = list; songList.clear(); } }
         ++version;
         if (list.isEmpty()) { busy = false; setStatus (e, true); return; }
+        if (src == DigSource::Discogs && f.text.trim().isNotEmpty()) { busy = false; setStatus ("Pick a record to see its songs."); return; }
         // Load the first record that works; skip ones with no usable track.
         for (int i = 0; i < juce::jmin (4, list.size()); ++i)
         {
             auto r = list[i];
-            if (src == DigSource::Discogs) { juce::MessageManager::callAsync ([wp = juce::WeakReference<CrateSevenProcessor> (this), r] { if (wp) wp->openResult (r); }); return; }
+            if (src == DigSource::Discogs) { juce::MessageManager::callAsync ([wp = juce::WeakReference<CrateSevenProcessor> (this), r, id] { if (wp && ! wp->digCancelled (id)) wp->openResult (r); }); return; }
             if (src == DigSource::FreeAudio) { e = {}; if (! digger.archiveDetails (r, e, rnd)) { if (digCancelled (id)) return; continue; } }
             juce::MessageManager::callAsync ([wp = juce::WeakReference<CrateSevenProcessor> (this), r, id] { if (wp && ! wp->digCancelled (id)) wp->loadRecord (r); }); return;
         }
@@ -402,11 +454,58 @@ void CrateSevenProcessor::dig (DigSource src, const DigFilter& f)
     });
 }
 
+void CrateSevenProcessor::grabYouTube (const juce::String& input)
+{
+    const auto t = input.trim(); if (t.isEmpty()) { setStatus ("Paste a YouTube link, or type what to search for.", true); return; }
+    if (yt::looksLikeLink (t))
+    {
+        const auto vid = yt::videoId (t); if (vid.isEmpty()) { setStatus ("That isn't a link to a YouTube video.", true); return; }
+        loadRecord (yt::recordFor (vid)); return;
+    }
+    const int id = ++digId; busy = true; setStatus ("Searching YouTube");
+    digThread.post ([this, id, t]
+    {
+        if (digCancelled (id)) return;
+        juce::String e; const auto list = yt::search (t, e, [&] { return digCancelled (id); });
+        if (digCancelled (id)) return;
+        if (! list.isEmpty()) { const juce::ScopedLock l (lock); resultList = list; songList.clear(); }
+        busy = false; setStatus (list.isEmpty() ? e : "Pick a result to grab it.", list.isEmpty()); ++version;
+    });
+}
+
 void CrateSevenProcessor::openResult (const RecordInfo& r)
 {
+    if (r.source == "Discogs song") { loadSong (r); return; }
     if (r.source != "Discogs" || r.file.existsAsFile()) { loadRecord (r); return; }
-    const int id = ++digId; { const juce::ScopedLock l (lock); leadRecord = r; } busy = true; setStatus ("Found one. Listen, then drop your copy here.");
-    digThread.post ([this, r, id, token = prefs->getValue ("discogsToken")] { if (digCancelled (id)) return; Digger digger; digger.discogsToken = token; auto x = r; juce::String e; if (digger.discogsDetails (x, e)) { const juce::ScopedLock l (lock); if (! digCancelled (id)) leadRecord = x; } if (! digCancelled (id)) busy = false; ++version; });
+    const int id = ++digId; { const juce::ScopedLock l (lock); leadRecord = r; songList.clear(); } busy = true; setStatus ("Opening " + r.display());
+    digThread.post ([this, r, id, token = prefs->getValue ("discogsToken")]
+    {
+        if (digCancelled (id)) return;
+        Digger digger; digger.discogsToken = token; digger.discogsBase = discogsBase; auto x = r; juce::String e; juce::Array<RecordInfo> songs; const bool ok = digger.discogsDetails (x, e, &songs);
+        if (digCancelled (id)) return;
+        if (ok) { const juce::ScopedLock l (lock); leadRecord = x; songList = songs; }
+        busy = false; setStatus (! ok ? e : songs.isEmpty() ? "Discogs doesn't list this record's songs. Drop your copy here instead." : "Pick a song to load it from YouTube.", ! ok); ++version;
+    });
+}
+
+// Finds a song from a Discogs record on YouTube and loads it.
+void CrateSevenProcessor::loadSong (const RecordInfo& r)
+{
+    const int id = ++digId; if (fetching.exchange (false)) { ++jobId; progress = -1; }      // drop a grab that is still going, but not the stems of a song that is playing
+    busy = true; setStatus ("Looking for " + r.display() + " on YouTube");
+    digThread.post ([this, r, id]
+    {
+        if (digCancelled (id)) return;
+        juce::String e; const auto found = yt::findSong (r, e, [&] { return digCancelled (id); });
+        if (digCancelled (id)) return;
+        if (found.isEmpty())
+        {
+            if (e.isEmpty()) { const juce::ScopedLock l (lock); for (auto& s : songList) if (s.id == r.id) s.missing = true; }
+            busy = false; setStatus (e.isNotEmpty() ? e : juce::String ("No close match for that song on YouTube. Try another one, or drop your own copy here."), true); ++version; return;
+        }
+        auto x = r; x.source = "YouTube"; x.videos = found; x.id = found[0].id;
+        juce::MessageManager::callAsync ([wp = juce::WeakReference<CrateSevenProcessor> (this), x, id] { if (wp && ! wp->digCancelled (id)) wp->loadRecord (x); });
+    });
 }
 
 void CrateSevenProcessor::findFreeAudio (const RecordInfo& r) { DigFilter f; f.text = r.artist + " " + r.title; f.sampleSafe = false; dig (DigSource::FreeAudio, f); }
@@ -415,7 +514,8 @@ void CrateSevenProcessor::nextInHistory()  { if (canGoForward()) { ++historyPos;
 
 juce::Array<RecordInfo> CrateSevenProcessor::keptRecords() const
 {
-    juce::Array<RecordInfo> a; prefs->saveIfNeeded(); prefs->reload(); if (auto x = prefs->getXmlValue ("crate")) for (const auto& c : juce::ValueTree::fromXml (*x)) a.add (RecordInfo::fromTree (c)); return a;
+    juce::Array<RecordInfo> a; { const juce::ScopedLock l (prefs->getLock()); prefs->saveIfNeeded(); prefs->reload(); }      // reload() doesn't lock, and the loader reads these too
+    if (auto x = prefs->getXmlValue ("crate")) for (const auto& c : juce::ValueTree::fromXml (*x)) a.add (RecordInfo::fromTree (c)); return a;
 }
 bool CrateSevenProcessor::isKept() const { const auto s = song(); if (! s) return false; for (auto& r : keptRecords()) if (r.id == s->info.id && r.title == s->info.title) return true; return false; }
 void CrateSevenProcessor::toggleKeep()
@@ -455,7 +555,7 @@ juce::StringArray CrateSevenProcessor::exportPadWav (int i)
 {
     const auto s = song(); const auto r = kitSnapshot()[(size_t) i]; if (! s || ! r) return {}; const auto p = pads()[(size_t) i]; auto g = stemGains(); for (int k = 0; k < kStems; ++k) if (! ((p.stemMask >> k) & 1)) g[(size_t) k] = 0;
     const auto f = exporter::exportsFor (s->info).getNonexistentChildFile (padTag (i, outBpm (*r)), ".wav", false);
-    return exporter::writeWav (f, exporter::mixPad (*r, g, juce::Decibels::decibelsToGain (p.gainDb)), r->length, r->sampleRate, outBpm (*r), r->beats) ? juce::StringArray (f.getFullPathName()) : juce::StringArray();
+    return exporter::writeWav (f, exporter::mixPad (*r, g, juce::Decibels::decibelsToGain (p.gainDb) * (r->split ? 1.0f : unsplitGain (stemGains()))), r->length, r->sampleRate, outBpm (*r), r->beats) ? juce::StringArray (f.getFullPathName()) : juce::StringArray();
 }
 juce::StringArray CrateSevenProcessor::exportPadStems (int i)
 {

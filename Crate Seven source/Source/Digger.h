@@ -18,7 +18,8 @@ public:
     juce::String discogsBase { "https://api.discogs.com" }, archiveBase { "https://archive.org" };
 
     juce::Array<RecordInfo> searchDiscogs (const DigFilter&, juce::String& error, juce::Random&);
-    bool discogsDetails (RecordInfo&, juce::String& error);                       // fills in the video link
+    bool discogsDetails (RecordInfo&, juce::String& error, juce::Array<RecordInfo>* tracks = nullptr);   // fills in the video links, and lists the songs
+    static juce::String cleanName (juce::String);                                 // "Nirvana (2)*" is how Discogs writes the second Nirvana
     juce::Array<RecordInfo> searchArchive (const DigFilter&, juce::String& error, juce::Random&);
     bool archiveDetails (RecordInfo&, juce::String& error, juce::Random&);        // picks a track and its audio link
     bool download (RecordInfo&, const juce::File& folder, juce::String& error, const std::function<bool (float)>&);

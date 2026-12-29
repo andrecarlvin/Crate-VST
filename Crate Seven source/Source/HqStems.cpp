@@ -1,13 +1,110 @@
 #include "HqStems.h"
 #include "Exporter.h"
 #include "Dsp.h"
+#include <atomic>
+#include <string>
+#include <thread>
 
 namespace hq
 {
 static const char* files[kStems] { "vocals", "drums", "bass", "other" };
 
+// Runs the same models as the demucs command, but takes the parts the pads play first, overlaps sections by a tenth
+// instead of a quarter, and passes plain samples instead of WAV files. Give it: model, input, output folder, frames to do first.
+static const char* splitter = R"PY(
+import sys
+import numpy as np, torch as th
+from demucs.pretrained import get_model
+name, src, out, spans = sys.argv[1:5]
+th.set_grad_enabled(False)
+th.set_flush_denormal(True)  # near-silent passages otherwise slow the processor down
+spans = [tuple(map(int, s.split("-"))) for s in spans.split(",") if s]
+bag = get_model(name)
+device = "mps" if th.backends.mps.is_available() else "cpu"
+models = [m.to(device).eval() for m in bag.models]
+mix = th.from_numpy(np.fromfile(src, "<i2").reshape(-1, 2).T.astype("float32") / 32767)
+length = mix.shape[-1]
+mean, std = mix.mean(), mix.mean(0).std() + 1e-8
+mix = (mix - mean) / std
+seg = int(bag.models[0].segment * bag.samplerate)
+lap = seg // 10
+
+# As few sections as possible over the parts wanted first, then others to fill the gaps between them.
+first = []
+for a, b in spans:
+    while not first or first[-1] + seg < length:
+        done = first[-1] + seg - lap // 2 if first else 0
+        if done >= b:
+            break
+        first.append(max(0, min(max(a, done) - lap // 2, length - seg)))
+rest, end = [], 0
+for s in first + [length]:
+    if s > (end - lap // 4 if 0 < end and s < length else end):
+        lo, hi = max(0, end - lap), max(0, min(s + lap, length) - seg)
+        n = max(0, -((lo - hi) // (seg - lap)))
+        rest += [lo + (hi - lo) * k // n for k in range(n + 1)] if n else [max(0, min((lo + hi) // 2, length - seg))]
+    end = s + seg
+order = first + rest
+fade = th.minimum(th.arange(1, seg + 1), th.arange(seg, 0, -1)).float()
+# Later sections fade out before the finished parts, so those never change again.
+open_ = th.ones(length)
+ramp = 4410
+for a, b in spans if rest else []:
+    lo, hi = max(0, a - ramp), min(length, b + ramp)
+    t = th.arange(lo, hi)
+    open_[lo:hi] = th.minimum(open_[lo:hi], th.maximum((a - t) / ramp, (t - b + 1) / ramp).clamp(0, 1))
+total, weight = th.zeros(len(bag.sources), 2, length), th.zeros(length)
+
+def save(prefix, parts):
+    for i, source in enumerate(bag.sources):
+        with open(f"{out}/{prefix}{source}.raw", "wb") as f:
+            for a, b in parts:
+                x = (total[i, :, a:b] / weight[a:b] * std + mean).clamp(-1, 1) * 32767
+                f.write(x.round().short().T.contiguous().numpy().astype("<i2").tobytes())
+
+for n, s in enumerate(order, 1):
+    piece = mix[:, s:s + seg]
+    size = piece.shape[-1]
+    w = fade[:size] if n <= len(first) else fade[:size] * open_[s:s + size]
+    piece = th.nn.functional.pad(piece, (0, seg - size))[None].to(device)
+    for m, model in enumerate(models):
+        y = model(piece)[0, ..., :size].cpu()
+        for i in range(len(bag.sources)):
+            share = bag.weights[m][i] / sum(w[i] for w in bag.weights)
+            if share:
+                total[i, :, s:s + size] += y[i] * w * share
+        print("PROGRESS", (n - 1 + (m + 1) / len(models)) / len(order), flush=True)
+    weight[s:s + size] += w
+    if n == len(first) and n < len(order):
+        save("first-", spans)
+        print("FIRST", flush=True)
+save("", [(0, length)])
+)PY";
+
 juce::File homeFolder() { return juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile (".crate-seven"); }
-static juce::File cache (const juce::String& key) { return homeFolder().getChildFile ("stems").getChildFile (key); }
+static juce::File cache (const juce::String& key, bool best) { return homeFolder().getChildFile ("stems").getChildFile (key + (best ? "-best" : "")); }
+
+int runProcess (const juce::StringArray& args, const std::function<void (const juce::String&)>& onLine, const std::function<bool()>& stop)
+{
+    juce::ChildProcess p;
+    if (! p.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr)) return -1;
+    juce::CriticalSection lock; juce::StringArray lines; std::atomic<bool> ended { false };
+    // Reading blocks, so it has its own thread: a full pipe never stalls the program, and Cancel stays quick.
+    std::thread reader ([&]
+    {
+        std::string s; char c;
+        auto flush = [&] { if (! s.empty()) { const juce::ScopedLock l (lock); lines.add (juce::String::fromUTF8 (s.data(), (int) s.size())); s.clear(); } };
+        while (p.readProcessOutput (&c, 1) == 1) { if (c == '\n' || c == '\r') flush(); else if (s.size() < 65536) s += c; }
+        flush(); ended = true;
+    });
+    auto drain = [&] { juce::StringArray l; { const juce::ScopedLock sl (lock); l.swapWith (lines); } for (auto& x : l) onLine (x); };
+    bool stopped = false;
+    while (! ended) { drain(); if (! stopped && stop()) { stopped = true; p.kill(); } juce::Thread::sleep (40); }
+    reader.join(); drain();
+    if (stopped) return -2;
+    p.waitForProcessToFinish (5000);
+    return (int) p.getExitCode();
+}
 
 juce::File findDemucs()
 {
@@ -41,33 +138,76 @@ static PcmPtr readStem (const juce::File& f, int frames)
     return p;
 }
 
-bool loadCached (const juce::String& key, int frames, std::array<PcmPtr, kStems>& out)
+bool loadCached (const juce::String& key, bool best, int frames, std::array<PcmPtr, kStems>& out)
 {
     std::array<PcmPtr, kStems> s;
-    for (int i = 0; i < kStems; ++i) { const auto f = cache (key).getChildFile (juce::String (files[i]) + ".flac"); if (! f.existsAsFile() || (s[(size_t) i] = readStem (f, frames)) == nullptr) return false; }
+    for (int i = 0; i < kStems; ++i) { const auto f = cache (key, best).getChildFile (juce::String (files[i]) + ".flac"); if (! f.existsAsFile() || (s[(size_t) i] = readStem (f, frames)) == nullptr) return false; }
     out = s; return true;
 }
 
-bool separate (const juce::File& demucs, const Pcm& pcm, const juce::String& key, std::array<PcmPtr, kStems>& out, juce::String& error, const std::function<bool()>& stop)
+bool separate (const juce::File& demucs, const Pcm& pcm, bool best, std::array<PcmPtr, kStems>& out, juce::String& error, const std::function<bool (float)>& progress,
+               const Spans& first, const std::function<void (const std::array<PcmPtr, kStems>&)>& onFirst)
 {
     const auto work = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("crate-seven-" + juce::Uuid().toString());
     struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { work };
     work.createDirectory();
-    const auto in = work.getChildFile ("in.wav"); const int n = pcm.frames();
+    const int n = pcm.frames(); const juce::String model (best ? "htdemucs_ft" : "htdemucs"); juce::String lastLine;
+    juce::StringArray lowPriority;
+   #if JUCE_MAC || JUCE_LINUX
+    lowPriority.addArray ({ "/usr/bin/nice", "-n", "15" });                            // the DAW's audio comes first
+   #endif
+
+   #if JUCE_WINDOWS
+    const auto python = demucs.getSiblingFile ("python.exe");
+   #else
+    const auto python = demucs.getSiblingFile ("python3");
+   #endif
+    if (python.existsAsFile())
+    {
+        const auto script = work.getChildFile ("split.py"), raw = work.getChildFile ("in.raw");
+        if (! script.replaceWithText (splitter) || ! raw.replaceWithData (pcm.d.data(), pcm.d.size() * 2)) { error = "Can't write temporary files."; return false; }
+        auto read = [&] (const juce::String& prefix, int frames, std::array<PcmPtr, kStems>& to)
+        {
+            for (int i = 0; i < kStems; ++i)
+            {
+                juce::FileInputStream f (work.getChildFile (prefix + files[i] + ".raw")); const auto bytes = (size_t) frames * 4; if (! f.openedOk() || f.getTotalLength() != (juce::int64) bytes) return false;
+                auto p = std::make_shared<Pcm>(); p->d.resize ((size_t) frames * 2); if ((size_t) f.read (p->d.data(), bytes) != bytes) return false; to[(size_t) i] = p;
+            }
+            return true;
+        };
+        juce::StringArray spans; int firstFrames = 0; for (auto& [a, b] : first) { spans.add (juce::String (a) + "-" + juce::String (b)); firstFrames += b - a; }
+        auto args = lowPriority; args.addArray ({ python.getFullPathName(), "-I", script.getFullPathName(), model, raw.getFullPathName(), work.getFullPathName(), spans.joinIntoString (",") }); float done = 0;
+        const int code = runProcess (args, [&] (const juce::String& l)
+        {
+            if (l.startsWith ("PROGRESS")) done = juce::jlimit (0.0f, 1.0f, l.substring (9).getFloatValue());
+            else if (l == "FIRST") { std::array<PcmPtr, kStems> s; if (onFirst && read ("first-", firstFrames, s)) onFirst (s); }
+        }, [&] { return ! progress (done); });
+        if (code == -2) return false;
+        std::array<PcmPtr, kStems> s; if (code == 0 && read ({}, n, s)) { out = s; return true; }
+    }
+
+    // Demucs was installed some other way: use its own command.
+    const auto in = work.getChildFile ("in.wav");
     {
         juce::AudioBuffer<float> b (2, n); for (int c = 0; c < 2; ++c) { auto* d = b.getWritePointer (c); for (int i = 0; i < n; ++i) d[i] = pcm.get (c, i); }
         if (! exporter::writeWav (in, b, n, kSongSR, 0, 0)) { error = "Can't write temporary files."; return false; }
     }
+    const int passes = best ? kStems : 1;
     auto run = [&] (const juce::StringArray& extra)
     {
-        juce::StringArray a { demucs.getFullPathName(), "-n", "htdemucs", "-o", work.getFullPathName() }; a.addArray (extra); a.add (in.getFullPathName());
-        juce::ChildProcess p;
-        // No output is captured, so a full pipe can never stall it.
-        if (! p.start (a, 0)) return -1;
-        while (p.isRunning()) { if (stop()) { p.kill(); return -2; } juce::Thread::sleep (100); }
-        return (int) p.getExitCode();
+        auto a = lowPriority;
+        // Clamping keeps every stem at its true level; the default would turn a loud stem down on its own.
+        a.addArray ({ demucs.getFullPathName(), "-n", model, "--clip-mode", "clamp", "-o", work.getFullPathName() }); a.addArray (extra); a.add (in.getFullPathName());
+        int pass = 0; float last = 0, done = 0;
+        return runProcess (a, [&] (const juce::String& l)
+        {
+            if (! l.contains ("%|")) { if (l.trim().isNotEmpty()) lastLine = l.trim(); return; }
+            const float f = juce::jlimit (0.0f, 1.0f, l.trimStart().upToFirstOccurrenceOf ("%", false, false).getFloatValue() / 100.0f);
+            if (f < last - 0.5f) pass = juce::jmin (pass + 1, passes - 1);             // each model draws its own bar
+            last = f; done = ((float) pass + f) / (float) passes;
+        }, [&] { return ! progress (done); });
     };
-    const auto res = work.getChildFile ("htdemucs").getChildFile ("in"); int code = -1;
+    const auto res = work.getChildFile (model).getChildFile ("in"); int code = -1;
    #if JUCE_MAC && JUCE_ARM
     code = run ({ "-d", "mps" });
     if (code == -2) return false;
@@ -77,17 +217,19 @@ bool separate (const juce::File& demucs, const Pcm& pcm, const juce::String& key
     std::array<PcmPtr, kStems> s;
     for (int i = 0; i < kStems; ++i)
         if ((s[(size_t) i] = readStem (res.getChildFile (juce::String (files[i]) + ".wav"), n)) == nullptr)
-        { error = "Demucs didn't finish (code " + juce::String (code) + "). Using the built-in splitter."; return false; }
-    out = s;
+        { error = "Demucs didn't finish (" + (code == -1 ? juce::String ("it wouldn't start") : lastLine.isNotEmpty() ? lastLine.substring (0, 80) : "code " + juce::String (code)) + "). Using the quick stems."; return false; }
+    out = s; return true;
+}
 
-    const auto dir = cache (key); dir.createDirectory();
+void saveCached (const juce::String& key, bool best, const std::array<PcmPtr, kStems>& s)
+{
+    const int n = s[0]->frames(); const auto dir = cache (key, best); dir.createDirectory();
     for (int i = 0; i < kStems; ++i)
     {
         const auto f = dir.getChildFile (juce::String (files[i]) + ".flac"); f.deleteFile(); auto os = f.createOutputStream(); if (os == nullptr) break;
-        juce::FlacAudioFormat flac; std::unique_ptr<juce::AudioFormatWriter> w (flac.createWriterFor (os.get(), kSongSR, 2, 16, {}, 5)); if (w == nullptr) break; os.release();
+        juce::FlacAudioFormat flac; std::unique_ptr<juce::AudioFormatWriter> w (flac.createWriterFor (os.get(), kSongSR, 2, 16, {}, 2)); if (w == nullptr) break; os.release();
         juce::AudioBuffer<float> b (2, n); for (int c = 0; c < 2; ++c) { auto* d = b.getWritePointer (c); for (int k = 0; k < n; ++k) d[k] = s[(size_t) i]->get (c, k); }
         w->writeFromAudioSampleBuffer (b, 0, n);
     }
-    return true;
 }
 }

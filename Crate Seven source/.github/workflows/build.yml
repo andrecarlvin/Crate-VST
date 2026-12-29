@@ -1,0 +1,47 @@
+name: Build Crate Seven
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir -p "out/Crate Seven"
+          cp -R "build/CrateSeven_artefacts/Release/VST3/Crate Seven.vst3" "out/Crate Seven/"
+          cp README.md "out/Crate Seven/"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cp -R "build/CrateSeven_artefacts/Release/AU/Crate Seven.component" "out/Crate Seven/"
+            codesign --force --deep -s - "out/Crate Seven/Crate Seven.vst3"
+            codesign --force --deep -s - "out/Crate Seven/Crate Seven.component"
+            cp "Scripts/Studio stems - Mac.command" "out/Crate Seven/"
+            chmod +x "out/Crate Seven/Studio stems - Mac.command"
+            cd out && ditto -c -k --keepParent "Crate Seven" "../Crate-Seven-macOS.zip"
+          else
+            cp "Scripts/Studio stems - Windows.bat" "out/Crate Seven/"
+            cd out && 7z a "../Crate-Seven-Windows.zip" "Crate Seven"
+          fi
+      # Upload before validating, so a failed check never costs you the build.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Crate-Seven-${{ matrix.name }}
+          path: Crate-Seven-*.zip
+      - name: Check with pluginval
+        shell: bash
+        run: |
+          curl -L -o pv.zip "https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_${{ matrix.name }}.zip"
+          if [ "$RUNNER_OS" = "macOS" ]; then unzip -q pv.zip; PV=./pluginval.app/Contents/MacOS/pluginval; else 7z x pv.zip; PV=./pluginval.exe; fi
+          "$PV" --strictness-level 5 --validate-in-process --validate "out/Crate Seven/Crate Seven.vst3"

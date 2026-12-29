@@ -1,6 +1,8 @@
 #include "Digger.h"
+#include "YouTube.h"
+#include <algorithm>
 
-static const char* userAgent = "User-Agent: CrateSeven/1.0 (audio plugin)";
+static const char* userAgent = "User-Agent: CrateSeven/1.3 (audio plugin)";
 
 juce::var Digger::getJson (const juce::URL& url, const juce::String& headers, juce::String& error, const juce::String& site)
 {
@@ -23,61 +25,127 @@ static juce::String text (const juce::var& v)     // archive.org fields may be a
     return v.toString();
 }
 
+juce::String Digger::cleanName (juce::String s)
+{
+    s = (s + " ").replace ("* ", " ").replace ("*,", ",");
+    for (int at = 0; (at = s.indexOf (at, " (")) >= 0;)             // several artists can each have a number
+    {
+        const int end = s.indexOf (at, ")"); const auto n = end > 0 ? s.substring (at + 2, end) : juce::String();
+        if (n.isNotEmpty() && n.length() < 5 && n.containsOnly ("0123456789")) s = s.substring (0, at) + s.substring (end + 1); else ++at;
+    }
+    s = s.trim();
+    if (const int eq = s.indexOf (" = "); eq > 0 && s.substring (0, eq).equalsIgnoreCase (s.substring (eq + 3))) s = s.substring (0, eq);      // "Name = Name"
+    if (s.endsWithIgnoreCase (", The")) s = "The " + s.dropLastCharacters (5);
+    return s.trim();
+}
+
 juce::Array<RecordInfo> Digger::searchDiscogs (const DigFilter& f, juce::String& error, juce::Random& rng)
 {
-    juce::Array<RecordInfo> out;
+    juce::Array<RecordInfo> out; const auto words = f.text.trim();
     if (discogsToken.trim().isEmpty()) { error = "Discogs needs a free access token. Add yours in Settings."; return out; }
     const auto auth = "Authorization: Discogs token=" + discogsToken.trim();
-    auto make = [&] (int page, int year)
+    auto make = [&] (int page, int year, const char* wordsField)
     {
         juce::URL u (discogsBase + "/database/search");
-        u = u.withParameter ("type", "release").withParameter ("per_page", "50").withParameter ("page", juce::String (page));
+        u = u.withParameter ("type", "release").withParameter ("per_page", words.isEmpty() ? "50" : "100").withParameter ("page", juce::String (page));
         if (f.style.isNotEmpty())   u = u.withParameter ("style", f.style);
         if (f.country.isNotEmpty()) u = u.withParameter ("country", f.country);
-        if (f.text.isNotEmpty())    u = u.withParameter ("q", f.text);
+        if (words.isNotEmpty())     u = u.withParameter (wordsField, words);
         if (year > 0)               u = u.withParameter ("year", juce::String (year));
         return u;
     };
-    // Discogs filters by a single year, so take a random one from the chosen range.
-    int year = 0;
-    const int thisYear = juce::Time::getCurrentTime().getYear();
-    if (f.yearFrom > 0 || f.yearTo > 0)
-    {
-        const int a = f.yearFrom > 0 ? f.yearFrom : 1900, b = juce::jmax (a, f.yearTo > 0 ? f.yearTo : thisYear);
-        year = a + rng.nextInt (b - a + 1);
-    }
-    auto first = getJson (make (1, year), auth, error, "Discogs");
-    if (error.isNotEmpty()) return out;
-    const int pages = juce::jlimit (1, 200, (int) first["pagination"]["pages"]);
-    auto page = first;
-    if (pages > 1 && f.text.isEmpty()) { juce::String e; auto p = getJson (make (1 + rng.nextInt (pages), year), auth, e, "Discogs"); if (e.isEmpty()) page = p; }
+    const int thisYear = juce::Time::getCurrentTime().getYear(), first = f.yearFrom > 0 ? f.yearFrom : 1900, last = juce::jmax (first, f.yearTo > 0 ? juce::jmin (f.yearTo, thisYear) : thisYear);      // this decade isn't over
+    const bool anyYear = f.yearFrom <= 0 && f.yearTo <= 0;
+    // Discogs filters by a single year. Digging takes a random one from the range; a search looks at all of them and filters below.
+    const int year = anyYear || words.isNotEmpty() ? 0 : first + rng.nextInt (last - first + 1);
 
-    juce::Array<RecordInfo> rest;
+    auto page = getJson (make (1, year, "q"), auth, error, "Discogs");
+    if (error.isNotEmpty()) return out;
+    if (words.isNotEmpty())
+    {
+        if (auto* a = page["results"].getArray(); a == nullptr || a->isEmpty()) { page = getJson (make (1, 0, "track"), auth, error, "Discogs"); if (error.isNotEmpty()) return out; }
+    }
+    else if (const int pages = juce::jlimit (1, 200, (int) page["pagination"]["pages"]); pages > 1)
+    {
+        juce::String e; auto p = getJson (make (1 + rng.nextInt (pages), year, "q"), auth, e, "Discogs"); if (e.isEmpty()) page = p;
+    }
+
+    juce::Array<RecordInfo> rest; juce::StringArray albums;
     if (auto* a = page["results"].getArray())
         for (auto& r : *a)
         {
-            RecordInfo i; i.source = "Discogs"; i.id = r["id"].toString();
+            RecordInfo i; i.source = "Discogs"; i.id = r["id"].toString(); i.release = i.id;
             const auto full = r["title"].toString();                             // "Artist - Title"
-            i.artist = full.upToFirstOccurrenceOf (" - ", false, false); i.title = full.fromFirstOccurrenceOf (" - ", false, false);
+            i.artist = cleanName (full.upToFirstOccurrenceOf (" - ", false, false)); i.title = full.fromFirstOccurrenceOf (" - ", false, false).trim();
             if (i.title.isEmpty()) { i.title = full; i.artist = {}; }
             i.year = r["year"].toString(); i.country = r["country"].toString(); i.style = text (r["style"]);
             i.have = r["community"]["have"]; i.want = r["community"]["want"];
             i.pageUrl = "https://www.discogs.com" + r["uri"].toString();
+            if (words.isNotEmpty())
+            {
+                if (! anyYear && (i.year.getIntValue() < first || i.year.getIntValue() > last)) continue;
+                const auto album = r["master_id"].toString();                    // every pressing of an album shares this, so list it once
+                if (album.getLargeIntValue() > 0 && ! albums.addIfNotAlreadyThere (album)) continue;
+            }
             const bool fits = f.rarity == 0 || (f.rarity == 1 ? i.have >= 500 : i.have < 100);
             (fits ? out : rest).add (i);
         }
     if (out.isEmpty()) out = rest;                                              // nothing matched the rarity on this page: show what there is
-    for (int i = out.size(); --i > 0;) out.swap (i, rng.nextInt (i + 1));
-    if (out.isEmpty()) error = "No records matched. Widen the years or clear a filter.";
+    if (words.isEmpty()) for (int i = out.size(); --i > 0;) out.swap (i, rng.nextInt (i + 1));      // a search stays in Discogs's order, best match first
+    if (words.isNotEmpty())                                                     // just an artist's name: their own records first, best known at the top
+    {
+        const auto who = yt::wordsOf (words); auto theirs = [&] (const RecordInfo& r) { return yt::wordsOf (r.artist) == who; };
+        std::stable_sort (out.begin(), out.end(), [&] (const RecordInfo& a, const RecordInfo& b) { const bool x = theirs (a), y = theirs (b); return x != y ? x : x && a.have > b.have; });
+    }
+    if (out.isEmpty()) error = words.isEmpty() ? "No records matched. Widen the years or clear a filter." : "Nothing on Discogs matched. Try fewer words, or clear the filters.";
     return out;
 }
 
-bool Digger::discogsDetails (RecordInfo& r, juce::String& error)
+static juce::String artistNames (const juce::var& v)
 {
+    juce::String s;
+    if (auto* a = v.getArray())
+        for (int i = 0; i < a->size(); ++i)
+        {
+            const auto& x = a->getReference (i); s << Digger::cleanName (x["name"].toString());
+            if (i + 1 < a->size()) { const auto j = x["join"].toString().trim(); s << (j.isEmpty() || j == "," ? juce::String (", ") : " " + j + " "); }
+        }
+    return s;
+}
+
+static int clock (const juce::String& s)       // "3:45" or "1:02:03" in seconds, 0 if not given
+{
+    int t = 0; for (auto& p : juce::StringArray::fromTokens (s, ":", "")) t = t * 60 + p.getIntValue(); return t;
+}
+
+bool Digger::discogsDetails (RecordInfo& r, juce::String& error, juce::Array<RecordInfo>* tracks)
+{
+    if (discogsToken.trim().isEmpty()) { error = "Discogs needs a free access token. Add yours in Settings."; return false; }
     auto v = getJson (juce::URL (discogsBase + "/releases/" + r.id), "Authorization: Discogs token=" + discogsToken.trim(), error, "Discogs");
     if (error.isNotEmpty()) return false;
-    if (auto* a = v["videos"].getArray()) if (a->size() > 0) r.videoUrl = (*a)[0]["uri"].toString();
-    return true;
+    if (auto* a = v["videos"].getArray())
+        for (auto& x : *a)
+        {
+            const auto link = x["uri"].toString(); if (r.videoUrl.isEmpty()) r.videoUrl = link;
+            if (const auto id = yt::videoId (link); id.isNotEmpty()) { VideoRef ref; ref.id = id; ref.title = x["title"].toString(); ref.seconds = x["duration"]; r.videos.add (ref); }
+        }
+    if (tracks == nullptr) return true;
+
+    const auto albumArtist = artistNames (v["artists"]);
+    std::function<void (const juce::var&)> list = [&] (const juce::var& songs)
+    {
+        if (auto* a = songs.getArray())
+            for (auto& x : *a)
+            {
+                if (x["sub_tracks"].isArray()) { list (x["sub_tracks"]); continue; }
+                const auto kind = x["type_"].toString(), title = x["title"].toString().trim(); if (title.isEmpty() || (kind.isNotEmpty() && kind != "track")) continue;
+                RecordInfo t = r; t.source = "Discogs song"; t.title = title; t.release = r.id; t.seconds = clock (x["duration"].toString()); t.have = t.want = 0; t.videoUrl = {};
+                const auto own = artistNames (x["artists"]); t.artist = own.isNotEmpty() ? own : albumArtist.isNotEmpty() ? albumArtist : r.artist;
+                t.id = r.id + "/" + juce::String (tracks->size() + 1);
+                tracks->add (t);
+            }
+    };
+    list (v["tracklist"]); return true;
 }
 
 juce::String Digger::licenceName (const juce::String& url)

@@ -1,4 +1,8 @@
 #include "Dsp.h"
+#include <thread>
+#include <mutex>
+#include <deque>
+#include <atomic>
 #include "../ThirdParty/signalsmith-stretch/signalsmith-stretch.h"
 #include <cmath>
 
@@ -333,7 +337,6 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
     std::array<std::vector<float>, kStems> acc; for (auto& a : acc) a.assign ((size_t) n * 2, 0.0f);
 
     struct Fr { std::vector<float> l, r, mag; };
-    std::vector<Fr> ring; int ringStart = -LW;                       // holds [ringStart, ringStart + ring.size())
     auto makeFrame = [&] (int idx)
     {
         Fr f { std::vector<float> (2 * N, 0.0f), std::vector<float> (2 * N, 0.0f), std::vector<float> ((size_t) B, 0.0f) };
@@ -351,15 +354,22 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
         lb[(size_t) b] = (float) juce::jlimit (0.0, 1.0, (260.0 - hz) / 110.0);
         vb[(size_t) b] = (float) (juce::jlimit (0.0, 1.0, (hz - 170.0) / 130.0) * juce::jlimit (0.0, 1.0, (9000.0 - hz) / 3000.0));
     }
-    std::vector<float> tmp ((size_t) (2 * LW + 1)), H1 ((size_t) B), H2 ((size_t) B), P ((size_t) B), t (2 * N);
-    for (int b0 = 0; b0 < frames; b0 += block)
+    // Each thread takes its own stretch of the song. They only share samples where two stretches meet.
+    const int threads = juce::jlimit (1, 4, juce::SystemStats::getNumPhysicalCpus()), share = (frames + threads - 1) / threads; std::mutex seam; std::atomic<bool> stopped { false };
+    auto work = [&] (int begin, int end)
     {
-        if (progress && ! progress ((float) b0 / (float) frames)) return false;
-        const int need0 = b0 - LW, need1 = juce::jmin (frames, b0 + block) + LW;
-        while (! ring.empty() && ringStart < need0) { ring.erase (ring.begin()); ++ringStart; }
+    std::deque<Fr> ring; int ringStart = begin - LW;                 // holds [ringStart, ringStart + ring.size())
+    std::array<std::vector<float>, kStems> mask; for (auto& m : mask) m.resize ((size_t) B);
+    std::vector<float> tmp ((size_t) (2 * LW + 1)), H1 ((size_t) B), H2 ((size_t) B), P ((size_t) B), t (2 * N);
+    for (int b0 = begin; b0 < end; b0 += block)
+    {
+        if (begin == 0 && progress && ! progress ((float) b0 / (float) end)) stopped = true;
+        if (stopped) return;
+        const int need0 = b0 - LW, need1 = juce::jmin (end, b0 + block) + LW;
+        while (! ring.empty() && ringStart < need0) { ring.pop_front(); ++ringStart; }
         if (ring.empty()) ringStart = need0;
         while (ringStart + (int) ring.size() < need1) ring.push_back (makeFrame (ringStart + (int) ring.size()));
-        for (int i = b0; i < juce::jmin (frames, b0 + block); ++i)
+        for (int i = b0; i < juce::jmin (end, b0 + block); ++i)
         {
             auto fr = [&] (int j) -> const Fr& { return ring[(size_t) (j - ringStart)]; };
             const auto& F = fr (i);
@@ -371,7 +381,6 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
                 c = 0; for (int j = juce::jmax (0, b - W); j <= juce::jmin (B - 1, b + W); ++j) tmp[(size_t) c++] = F.mag[(size_t) j];
                 P[(size_t) b] = median (tmp.data(), c);
             }
-            std::array<std::vector<float>, kStems> mask; for (auto& m : mask) m.resize ((size_t) B);
             for (int b = 0; b < B; ++b)
             {
                 auto u = (size_t) b * 2; auto z = (size_t) b;
@@ -381,7 +390,7 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
                 const float harm = 1 - perc, voc = (1 - lb[z]) * vb[z] * centre * (0.15f + 0.85f * moving);
                 mask[Drums][z] = perc; mask[Bass][z] = harm * lb[z]; mask[Vocals][z] = harm * voc; mask[Music][z] = harm * (1 - lb[z] - voc);
             }
-            const int s = (i - 3) * H;
+            const int s = (i - 3) * H; std::unique_lock<std::mutex> l (seam, std::defer_lock); if (i < begin + 4 || i >= end - 4) l.lock();
             for (int k = 0; k < kStems; ++k)
                 for (int c = 0; c < 2; ++c)
                 {
@@ -393,6 +402,9 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
                 }
         }
     }
+    };
+    std::vector<std::thread> others; for (int k = 1; k < threads; ++k) others.emplace_back (work, juce::jmin (frames, k * share), juce::jmin (frames, (k + 1) * share));
+    work (0, juce::jmin (frames, share)); for (auto& o : others) o.join(); if (stopped) return false;
     for (int k = 0; k < kStems; ++k)
     {
         out[(size_t) k] = std::make_shared<Pcm>(); auto& d = out[(size_t) k]->d; d.resize ((size_t) n * 2);
@@ -405,9 +417,9 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
 // ---------------------------------------------------------------- rendering a pad to the project
 juce::String renderKey (const Song& s, const PadSpec& p, const RenderSettings& r)
 {
-    juce::String k;
-    k << s.info.id << '|' << s.info.file.getFullPathName() << '|' << (s.hasStems ? (s.neuralStems ? 2 : 1) : 0) << '|' << juce::String (s.an->timeOfBeat (p.startBeat), 5)
-      << '|' << juce::String (s.an->timeOfBeat (p.startBeat + p.beats), 5) << '|' << p.beats << '|' << p.semis + r.semitones << '|' << (int) p.reverse << '|' << (int) r.tape << '|' << juce::String (r.targetBpm, 3) << '|' << r.sampleRate;
+    juce::String k; const double t0 = s.an->timeOfBeat (p.startBeat), t1 = s.an->timeOfBeat (p.startBeat + p.beats);
+    k << s.info.id << '|' << s.info.file.getFullPathName() << '|' << s.stemQuality (t0, t1) << '|' << juce::String (t0, 5)
+      << '|' << juce::String (t1, 5) << '|' << p.beats << '|' << p.semis + r.semitones << '|' << (int) p.reverse << '|' << (int) r.tape << '|' << juce::String (r.targetBpm, 3) << '|' << r.sampleRate;
     return k;
 }
 

@@ -22,8 +22,18 @@ class H(BaseHTTPRequestHandler):
             return self.send(mp3, 200, 'audio/mpeg')
         if self.headers.get('Authorization') != 'Discogs token=abc': return self.send({'message': 'no'}, 401)
         if u.path == '/database/search':
+            if 'q' in q and q['q'][0] == 'songs only': return self.send({'pagination': {'pages': 1}, 'results': []})
+            if 'q' in q or 'track' in q:
+                x = lambda i, m, y, t: {'id': i, 'master_id': m, 'title': t, 'year': y, 'country': 'US', 'style': ['Industrial'], 'uri': '/release/%d' % i, 'community': {'have': 900, 'want': 5}}
+                return self.send({'pagination': {'pages': 3}, 'results': [x(70, 7, '2008', 'Nine Inch Nails - The Slip'), x(71, 7, '2009', 'Nine Inch Nails - The Slip'), x(72, 0, '2008', 'Kevin MacLeod (2)* - Early Works')]})
             r = lambda i, h: {'id': i, 'title': 'Test Artist - Album %d' % i, 'year': '1974', 'country': 'Brazil', 'style': ['Funk'], 'uri': '/release/%d' % i, 'community': {'have': h, 'want': 5}}
             return self.send({'pagination': {'pages': 1}, 'results': [r(1, 12), r(2, 4000)]})
+        if u.path == '/releases/70':
+            a = [{'name': 'Nine Inch Nails', 'join': ''}]
+            return self.send({'artists': a, 'videos': [{'uri': 'https://www.youtube.com/watch?v=aaaaaaaaaaa', 'title': 'Nine Inch Nails - Discipline', 'duration': 259}],
+                'tracklist': [{'type_': 'heading', 'title': 'Side A'}, {'type_': 'track', 'position': 'A1', 'title': 'Discipline', 'duration': '4:19'},
+                              {'type_': 'index', 'title': 'Suite', 'sub_tracks': [{'type_': 'track', 'title': 'Corona Radiata', 'duration': '7:33'}]},
+                              {'type_': 'track', 'title': 'Zqxv Unfindable Wibble Song', 'duration': '3:00', 'artists': [{'name': 'Qwxz Nobody (3)', 'join': '&'}, {'name': 'Someone*', 'join': ''}]}]})
         if u.path.startswith('/releases/'): return self.send({'videos': [{'uri': 'https://example.com/v'}]})
         self.send({}, 404)
 HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()

@@ -23,10 +23,15 @@ struct Pcm
 };
 using PcmPtr = std::shared_ptr<Pcm>;
 
+struct VideoRef { juce::String id, title, channel; int seconds = 0; bool official = false; juce::File details; };   // details: what YouTube said about it, so it needn't be asked again; official: the label's own upload on YouTube Music
+
 struct RecordInfo
 {
     juce::String title, artist, year, country, style, licence, pageUrl, audioUrl, videoUrl, source, id;
-    int have = 0, want = 0;
+    juce::String release;                         // Discogs release number, if the song was picked from one
+    int have = 0, want = 0, seconds = 0;
+    bool missing = false;                         // looked for on YouTube, and not there
+    juce::Array<VideoRef> videos;                 // places to get it from, best first. Not saved.
     juce::File file;
     juce::String display() const { return artist.isNotEmpty() ? artist + juce::String::fromUTF8 (" \xe2\x80\x93 ") + title : title; }
 
@@ -36,7 +41,7 @@ struct RecordInfo
         t.setProperty ("title", title, nullptr).setProperty ("artist", artist, nullptr).setProperty ("year", year, nullptr)
          .setProperty ("country", country, nullptr).setProperty ("style", style, nullptr).setProperty ("licence", licence, nullptr)
          .setProperty ("page", pageUrl, nullptr).setProperty ("audio", audioUrl, nullptr).setProperty ("video", videoUrl, nullptr)
-         .setProperty ("source", source, nullptr).setProperty ("id", id, nullptr).setProperty ("file", file.getFullPathName(), nullptr);
+         .setProperty ("source", source, nullptr).setProperty ("id", id, nullptr).setProperty ("release", release, nullptr).setProperty ("file", file.getFullPathName(), nullptr);
         return t;
     }
     static RecordInfo fromTree (const juce::ValueTree& t)
@@ -44,7 +49,7 @@ struct RecordInfo
         RecordInfo r;
         r.title = t["title"]; r.artist = t["artist"]; r.year = t["year"]; r.country = t["country"]; r.style = t["style"];
         r.licence = t["licence"]; r.pageUrl = t["page"]; r.audioUrl = t["audio"]; r.videoUrl = t["video"];
-        r.source = t["source"]; r.id = t["id"];
+        r.source = t["source"]; r.id = t["id"]; r.release = t["release"];
         auto f = t["file"].toString();
         if (juce::File::isAbsolutePath (f)) r.file = juce::File (f);
         return r;
@@ -82,11 +87,17 @@ struct Song
     RecordInfo info;
     PcmPtr full;
     std::array<PcmPtr, kStems> stems;
-    bool hasStems = false, neuralStems = false;
+    bool hasStems = false, neuralStems = false, bestStems = false;
+    std::vector<std::pair<double, double>> ready; int readyQuality = 0;      // seconds that already have better stems while the rest is still being made
     std::shared_ptr<const Analysis> an;
     std::vector<float> overview;             // peak per column
     int frames() const { return full ? full->frames() : 0; }
     double seconds() const { return frames() / kSongSR; }
+    int stemQuality (double from, double to) const    // 0 not split, 1 quick, 2 studio, 3 finest
+    {
+        for (auto& r : ready) if (from >= r.first && to <= r.second) return readyQuality;
+        return hasStems ? (bestStems ? 3 : neuralStems ? 2 : 1) : 0;
+    }
 };
 using SongPtr = std::shared_ptr<const Song>;
 
