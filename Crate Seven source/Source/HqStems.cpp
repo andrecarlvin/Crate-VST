@@ -18,6 +18,7 @@ sys.dont_write_bytecode = False  # -I turns this on, and compiling PyTorch again
 import numpy as np, torch as th
 from demucs.pretrained import get_model
 name, out = sys.argv[1:3]
+spare = len(sys.argv) > 3
 parent, patience = os.getppid(), time.time() + 900
 th.set_grad_enabled(False)
 th.set_flush_denormal(True)  # near-silent passages otherwise slow the processor down
@@ -31,16 +32,20 @@ th.nn.functional.conv_transpose1d = direct
 bag = get_model(name)
 device = "mps" if th.backends.mps.is_available() else "cpu"
 models = [m.to(device).eval() for m in bag.models]
+seg = int(bag.models[0].segment * bag.samplerate)
+if spare:  # there is time, so get the slow first run over with
+    for m in models:
+        if not os.path.exists(out + "/go"):
+            m(th.randn(1, 2, seg, device=device) * 0.1)
 while not os.path.exists(out + "/go"):
     if os.getppid() != parent or time.time() > patience:
         sys.exit(1)
     time.sleep(0.02)
 spans = [tuple(map(int, s.split("-"))) for s in open(out + "/go").read().split(",") if s]
-mix = th.from_numpy(np.fromfile(out + "/in.raw", "<i2").reshape(-1, 2).T.astype("float32") / 32767)
+mix = th.from_numpy(np.fromfile(out + "/in.raw", "<f4").reshape(-1, 2).T.copy())
 length = mix.shape[-1]
 mean, std = mix.mean(), mix.mean(0).std() + 1e-8
 mix = (mix - mean) / std
-seg = int(bag.models[0].segment * bag.samplerate)
 lap = seg // 10
 
 # As few sections as possible over the parts wanted first, then others to fill the gaps between them.
@@ -80,8 +85,8 @@ def save(prefix, parts):
     for i, source in enumerate(bag.sources):
         with open(f"{out}/{prefix}{source}.raw", "wb") as f:
             for a, b in parts:
-                x = (total[i, :, a:b] / weight[a:b] * std + mean).clamp(-1, 1) * 32767
-                f.write(x.round().short().T.contiguous().numpy().astype("<i2").tobytes())
+                x = (total[i, :, a:b] / weight[a:b] * std + mean)
+                f.write(x.T.contiguous().numpy().astype("<f4").tobytes())
 
 sent, done = set(), set()
 for n, s in enumerate(order, 1):
@@ -151,7 +156,7 @@ juce::File findDemucs()
     return {};
 }
 
-static PcmPtr readStem (const juce::File& f, int frames)
+static PcmPtr readStem (const juce::File& f, int frames, float gain = 1)
 {
     juce::WavAudioFormat wav; juce::AudioFormatManager fm; fm.registerBasicFormats();
     std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (f));
@@ -161,16 +166,29 @@ static PcmPtr readStem (const juce::File& f, int frames)
     for (int at = 0; at < frames; at += 65536)
     {
         const int n = juce::jmin (65536, frames - at); b.clear(); r->read (&b, 0, n, at, true, true);
-        for (int i = 0; i < n; ++i) for (int c = 0; c < 2; ++c) p->d[(size_t) (at + i) * 2 + (size_t) c] = Pcm::enc (b.getSample (r->numChannels > 1 ? c : 0, i));
+        for (int i = 0; i < n; ++i) for (int c = 0; c < 2; ++c) p->d[(size_t) (at + i) * 2 + (size_t) c] = gain * b.getSample (r->numChannels > 1 ? c : 0, i);
     }
     return p;
 }
 
-bool loadCached (const juce::String& key, bool best, int frames, std::array<PcmPtr, kStems>& out)
+// The splitter leaves a little of the song out of all four parts. Drums and Music get it back, so that together they are exactly the song.
+static void addUp (std::array<PcmPtr, kStems>& s, const Pcm& song, int from)
+{
+    const bool made = s[Music] != nullptr; if (! made) { s[Music] = std::make_shared<Pcm>(); s[Music]->d.resize (s[0]->d.size()); }
+    auto& drums = s[Drums]->d; auto& music = s[Music]->d; const float share = made ? 0.5f : 0.0f;      // drums and music both score better with half each; vocals and bass stay clean
+    for (size_t i = 0; i < music.size(); ++i) { const float left = song.d[(size_t) from * 2 + i] - s[Vocals]->d[i] - drums[i] - s[Bass]->d[i] - music[i]; drums[i] += left * share; music[i] += left * (1 - share); }
+}
+
+bool loadCached (const juce::String& key, bool best, const Pcm& song, std::array<PcmPtr, kStems>& out)
 {
     std::array<PcmPtr, kStems> s;
-    for (int i = 0; i < kStems; ++i) { const auto f = cache (key, best).getChildFile (juce::String (files[i]) + ".flac"); if (! f.existsAsFile() || (s[(size_t) i] = readStem (f, frames)) == nullptr) return false; }
-    out = s; return true;
+    for (int i = 0; i < 3; ++i)                                                 // Music is what is left
+    {
+        const auto dir = cache (key, best), half = dir.getChildFile (juce::String (files[i]) + "-half.flac"), old = dir.getChildFile (juce::String (files[i]) + ".flac");      // before 1.6 they were 16-bit, at full level
+        const bool now = half.existsAsFile(); if (! now && ! old.existsAsFile()) return false;
+        if ((s[(size_t) i] = readStem (now ? half : old, song.frames(), now ? 2.0f : 1.0f)) == nullptr) return false;
+    }
+    addUp (s, song, 0); out = s; return true;
 }
 
 static juce::StringArray lowPriority()
@@ -189,7 +207,7 @@ struct Engine
     ~Engine() { if (process.isRunning()) { process.kill(); process.waitForProcessToFinish (2000); } work.deleteRecursively(); }
 };
 
-std::shared_ptr<Engine> warmUp (const juce::File& demucs, bool best)
+static std::shared_ptr<Engine> start (const juce::File& demucs, bool best, bool spare)
 {
     if (demucs == juce::File()) return {};
    #if JUCE_WINDOWS
@@ -199,24 +217,39 @@ std::shared_ptr<Engine> warmUp (const juce::File& demucs, bool best)
    #endif
     if (! python.existsAsFile()) return {};
     auto e = std::make_shared<Engine>(); e->best = best; const auto script = e->work.getChildFile ("split.py"); if (! script.replaceWithText (splitter)) return {};
-    auto args = lowPriority(); args.addArray ({ python.getFullPathName(), "-I", script.getFullPathName(), best ? "htdemucs_ft" : "htdemucs", e->work.getFullPathName() });
+    auto args = lowPriority(); args.addArray ({ python.getFullPathName(), "-I", script.getFullPathName(), best ? "htdemucs_ft" : "htdemucs", e->work.getFullPathName() }); if (spare) args.add ("spare");
     return e->process.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr) ? e : nullptr;
 }
+
+static juce::CriticalSection spareLock; static std::shared_ptr<Engine> spareEngine;
+std::shared_ptr<Engine> warmUp (const juce::File& demucs, bool best)
+{
+    std::shared_ptr<Engine> e; { const juce::ScopedLock l (spareLock); e.swap (spareEngine); }      // stopping one takes a moment, so never while holding the lock
+    if (e != nullptr && e->best == best && e->process.isRunning()) return e;
+    return start (demucs, best, false);
+}
+void keepReady (bool best)
+{
+    { const juce::ScopedLock l (spareLock); if (spareEngine != nullptr && spareEngine->best == best && spareEngine->process.isRunning()) return; }
+    auto e = start (findDemucs(), best, true); const juce::ScopedLock l (spareLock); e.swap (spareEngine);
+}
+void giveBack (std::shared_ptr<Engine> e) { if (e != nullptr && e->process.isRunning()) { const juce::ScopedLock l (spareLock); if (spareEngine == nullptr) spareEngine = e; } }
+void releaseSpare() { std::shared_ptr<Engine> e; const juce::ScopedLock l (spareLock); e.swap (spareEngine); }
 
 bool separate (const juce::File& demucs, std::shared_ptr<Engine> engine, const Pcm& pcm, bool best, std::array<PcmPtr, kStems>& out, juce::String& error, const std::function<bool (float)>& progress,
                const Spans& first, const std::function<void (int, const std::array<PcmPtr, kStems>&)>& onFirst)
 {
     const int n = pcm.frames(); const juce::String model (best ? "htdemucs_ft" : "htdemucs"); juce::String lastLine;
-    if (engine == nullptr || engine->best != best) engine = warmUp (demucs, best);
+    if (engine == nullptr || engine->best != best || ! engine->process.isRunning()) engine = warmUp (demucs, best);
     if (engine != nullptr)
     {
         const auto& work = engine->work; juce::StringArray spans; for (auto& [a, b] : first) spans.add (juce::String (a) + "-" + juce::String (b));
-        if (! work.getChildFile ("in.raw").replaceWithData (pcm.d.data(), pcm.d.size() * 2) || ! work.getChildFile ("go.part").replaceWithText (spans.joinIntoString (",")) || ! work.getChildFile ("go.part").moveFileTo (work.getChildFile ("go"))) { error = "Can't write temporary files."; return false; }
+        if (! work.getChildFile ("in.raw").replaceWithData (pcm.d.data(), pcm.d.size() * sizeof (float)) || ! work.getChildFile ("go.part").replaceWithText (spans.joinIntoString (",")) || ! work.getChildFile ("go.part").moveFileTo (work.getChildFile ("go"))) { error = "Can't write temporary files."; return false; }
         auto read = [&] (const juce::String& prefix, int frames, std::array<PcmPtr, kStems>& to)
         {
             for (int i = 0; i < kStems; ++i)
             {
-                juce::FileInputStream f (work.getChildFile (prefix + files[i] + ".raw")); const auto bytes = (size_t) frames * 4; if (! f.openedOk() || f.getTotalLength() != (juce::int64) bytes) return false;
+                juce::FileInputStream f (work.getChildFile (prefix + files[i] + ".raw")); const auto bytes = (size_t) frames * 2 * sizeof (float); if (! f.openedOk() || f.getTotalLength() != (juce::int64) bytes) return false;
                 auto p = std::make_shared<Pcm>(); p->d.resize ((size_t) frames * 2); if ((size_t) f.read (p->d.data(), bytes) != bytes) return false; to[(size_t) i] = p;
             }
             return true;
@@ -225,10 +258,10 @@ bool separate (const juce::File& demucs, std::shared_ptr<Engine> engine, const P
         const int code = follow (engine->process, [&] (const juce::String& l)
         {
             if (l.startsWith ("PROGRESS")) done = juce::jlimit (0.0f, 1.0f, l.substring (9).getFloatValue());
-            else if (l.startsWith ("FIRST")) { const int i = l.substring (6).getIntValue(); std::array<PcmPtr, kStems> s; if (onFirst && i < (int) first.size() && read ("first" + juce::String (i) + "-", first[(size_t) i].second - first[(size_t) i].first, s)) onFirst (i, s); }
+            else if (l.startsWith ("FIRST")) { const int i = l.substring (6).getIntValue(); std::array<PcmPtr, kStems> s; if (onFirst && i < (int) first.size() && read ("first" + juce::String (i) + "-", first[(size_t) i].second - first[(size_t) i].first, s)) { addUp (s, pcm, first[(size_t) i].first); onFirst (i, s); } }
         }, [&] { return ! progress (done); });
         if (code == -2) return false;
-        std::array<PcmPtr, kStems> s; if (code == 0 && read ({}, n, s)) { out = s; return true; }
+        std::array<PcmPtr, kStems> s; if (code == 0 && read ({}, n, s)) { addUp (s, pcm, 0); out = s; return true; }
     }
 
     const auto work = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("crate-seven-" + juce::Uuid().toString());
@@ -267,18 +300,19 @@ bool separate (const juce::File& demucs, std::shared_ptr<Engine> engine, const P
     for (int i = 0; i < kStems; ++i)
         if ((s[(size_t) i] = readStem (res.getChildFile (juce::String (files[i]) + ".wav"), n)) == nullptr)
         { error = "Demucs didn't finish (" + (code == -1 ? juce::String ("it wouldn't start") : lastLine.isNotEmpty() ? lastLine.substring (0, 80) : "code " + juce::String (code)) + "). Using the quick stems."; return false; }
-    out = s; return true;
+    addUp (s, pcm, 0); out = s; return true;
 }
 
 void saveCached (const juce::String& key, bool best, const std::array<PcmPtr, kStems>& s)
 {
     const int n = s[0]->frames(); const auto dir = cache (key, best); dir.createDirectory();
-    for (int i = 0; i < kStems; ++i)
+    for (int i = 0; i < 3; ++i)
     {
-        const auto f = dir.getChildFile (juce::String (files[i]) + ".flac"); f.deleteFile(); auto os = f.createOutputStream(); if (os == nullptr) break;
-        juce::FlacAudioFormat flac; std::unique_ptr<juce::AudioFormatWriter> w (flac.createWriterFor (os.get(), kSongSR, 2, 16, {}, 2)); if (w == nullptr) break; os.release();
-        juce::AudioBuffer<float> b (2, n); for (int c = 0; c < 2; ++c) { auto* d = b.getWritePointer (c); for (int k = 0; k < n; ++k) d[k] = s[(size_t) i]->get (c, k); }
-        w->writeFromAudioSampleBuffer (b, 0, n);
+        // Half level, because one part alone can peak higher than the song. Written aside first, in case two copies of the plugin save the same song.
+        juce::TemporaryFile temp (dir.getChildFile (juce::String (files[i]) + "-half.flac")); auto os = temp.getFile().createOutputStream(); if (os == nullptr) break;
+        juce::FlacAudioFormat flac; std::unique_ptr<juce::AudioFormatWriter> w (flac.createWriterFor (os.get(), kSongSR, 2, 24, {}, 2)); if (w == nullptr) break; os.release();
+        juce::AudioBuffer<float> b (2, n); for (int c = 0; c < 2; ++c) { auto* d = b.getWritePointer (c); for (int k = 0; k < n; ++k) d[k] = 0.5f * s[(size_t) i]->get (c, k); }
+        const bool ok = w->writeFromAudioSampleBuffer (b, 0, n); w.reset(); if (! ok || ! temp.overwriteTargetFileWithTemporary()) break;
     }
 }
 }

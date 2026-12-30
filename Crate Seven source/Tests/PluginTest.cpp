@@ -52,6 +52,14 @@ int main (int argc, char** argv)
     { set ("keys", 1); p.selected = 0; auto b = run (p, h, 0.5, { { 0, 72, true }, { 0, 76, true }, { 0.4, 72, false }, { 0.4, 76, false } }); check (rms (b, 0, 0.3) > 0.003f, "keys mode plays the pad across the keyboard, as chords"); set ("keys", 0); run (p, h, 0.2, {}); }
 
     std::cout << "Sequencer and capture\n";
+    {   // pad 1 plays, then pad 2 is pressed early: pad 1 carries on until the next bar
+        set ("choke", 1); set ("launch", 3); h.ppq = 0; auto b = run (p, h, 2.6, { { 0, 60, true }, { 1.0, 62, true } }); check (rms (b, 1.3, 0.5) > 0.003f && rms (b, 2.2, 0.3) > 0.003f, "a pad waiting for the bar doesn't cut the others off early"); set ("launch", 0); p.stopAll(); run (p, h, 0.3, {});
+    }
+    {   // what the sequencer sends out
+        set ("seqOn", 1); p.seqRow[0] = 1; p.seqRow[1] = 1 << 4; h.ppq = 0; int on = 0, off = 0, wheel = 0; std::array<int, 128> held {}; bool twice = false;
+        for (int i = 0; i < 500; ++i) { if (i == 400) set ("seqOn", 0); juce::AudioBuffer<float> a (2, 256); juce::MidiBuffer m; if (i == 10) m.addEvent (juce::MidiMessage::controllerEvent (1, 1, 64), 5); p.processBlock (a, m); h.ppq += 256 / 48000.0 * h.bpm / 60; for (const auto x : m) { const auto e = x.getMessage(); if (e.isNoteOn()) { ++on; twice = twice || held[(size_t) e.getNoteNumber()]++ > 0; } else if (e.isNoteOff()) { ++off; --held[(size_t) e.getNoteNumber()]; } else if (e.isController()) ++wheel; } }
+        check (on > 1 && on == off && ! twice && wheel == 1, "every sequenced note ends, and other MIDI passes through: " + juce::String (on) + " on, " + juce::String (off) + " off"); p.seqRow[0] = 0; p.seqRow[1] = 0; p.stopAll(); run (p, h, 0.3, {});
+    }
     { set ("seqOn", 1); p.seqRow[0] = 1; p.seqRow[1] = 1 << 4; h.ppq = 0; auto b = run (p, h, 1.9, {}); check (rms (b, 0, 0.3) > 0.003f, "sequencer plays with the host"); set ("seqOn", 0); p.stopAll(); run (p, h, 0.3, {}); check (p.exportSequence().size() == 1, "sequence exported"); }
     { pump (200); h.ppq = 64; run (p, h, 2.2, { { 0.01, 60, true }, { 0.49, 60, false }, { 0.51, 64, true }, { 0.99, 64, false }, { 1.0, 62, true }, { 1.99, 62, false } }); pump (200); const auto f = p.exportTake(); check (p.captured() == 3 && f.size() == 1, "last performance captured: " + juce::String (p.captured()) + " notes"); if (f.size()) { juce::FileInputStream in { juce::File (f[0]) }; juce::MidiFile mf; mf.readFrom (in); auto* t = mf.getTrack (1); juce::String s; for (auto* e : *t) if (e->message.isNoteOn()) s << e->message.getNoteNumber() << "@" << e->message.getTimeStamp() / 960 << " "; check (s == "60@0 64@1 62@2 ", "notes land on the grid: " + s); } }
 

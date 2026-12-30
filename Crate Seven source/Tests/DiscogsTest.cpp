@@ -77,6 +77,16 @@ int main (int argc, char** argv)
     check (Digger::cleanName ("Eruption (4) Featuring Precious Wilson") == "Eruption Featuring Precious Wilson" && Digger::cleanName ("Foo* & Bar (12)*") == "Foo & Bar", "and inside a list of artists");
     check (Digger::cleanName ("Nirvana (2)*") == "Nirvana" && Digger::cleanName ("Meters, The") == "The Meters" && Digger::cleanName ("Sun Ra (Live)") == "Sun Ra (Live)", "Discogs's artist name marks are removed");
 
+    std::cout << "Links\n";
+    {
+        auto rec = [] (const char* s) { return readDiscogsLink (s).record; };
+        check (rec ("https://www.discogs.com/release/249504-Rick-Astley-Never-Gonna-Give-You-Up") == "249504" && rec (" discogs.com/de/master/96559?x=1#y ") == "m96559" && rec ("https://www.discogs.com/Some-Artist-Title/release/12") == "12" && rec ("https://www.discogs.com/sell/release/12") == "12", "record links");
+        check (! readDiscogsLink ("https://discogs.com.example.com/release/1").isLink && ! readDiscogsLink ("https://example.com/discogs.com/release/1").isLink && ! readDiscogsLink ("master release 7").isLink && ! readDiscogsLink ("").isLink, "other sites and plain words are not links");
+        const auto a = readDiscogsLink ("https://www.discogs.com/artist/1-X"); check (a.isLink && ! a.isSearch && a.record.isEmpty(), "a Discogs page that is neither");
+        const auto l = readDiscogsLink ("https://www.discogs.com/search?q=a+b&type=release&decade=1970&year=1979&page=6&size_exact=7%22&style_exact=Rhythm+%26+Blues"); check (l.isSearch && l.page == 2 && l.search["q"] == "a b" && l.search["year"] == "1979" && l.search["format"] == "7\"" && l.search["style"] == "Rhythm & Blues", "search links keep their filters and page");
+        DigFilter f; f.text = "a & b"; f.style = "Soul"; f.yearFrom = 1970; f.yearTo = 1979; const auto back = readDiscogsLink (discogsPage (f).toString (true)); check (back.search["q"] == "a & b" && back.search["style"] == "Soul" && back.search["year"] == "1970-1979", "the website opens on the same search: " + discogsPage (f).toString (true));
+    }
+
     if (argc > 1)
     {
         auto pp = std::make_unique<CrateSevenProcessor>(); auto& p = *pp; p.setPlayConfigDetails (0, 2, 48000, 512); p.prepareToPlay (48000, 512); p.prefs->setValue ("neural", false); p.prefs->removeValue ("discogsToken"); p.discogsBase = argv[1];
@@ -88,6 +98,10 @@ int main (int argc, char** argv)
         f.yearFrom = 1970; f.yearTo = 1979; p.dig (DigSource::Discogs, f); check (waitFor ([&] { return ! p.busy; }, 20000) && p.statusIsError(), "years narrow a search: " + p.status());
         { const int now = juce::Time::getCurrentTime().getYear() / 10 * 10, n = (now - 1920) / 10 + 2; std::cout << "  years: " << d.from.getItemText (1) << " ... " << d.to.getItemText (d.to.getNumItems() - 1) << std::endl;
           check (d.from.getNumItems() == n && d.to.getNumItems() == n && d.from.getItemId (1) == 1920 && d.to.getItemId (1) == 1929 && d.from.getItemId (n - 1) == now && d.to.getItemId (n - 1) == now + 9, "years go in tens from the 1920s to this decade"); }
+        juce::SystemClipboard::copyTextToClipboard ("https://www.discogs.com/master/7-The-Slip"); d.paste.onClick(); check (d.next.getButtonText() == "Open Discogs link" && waitFor ([&] { return ! p.busy; }, 20000) && p.songs().size() == 3 && p.lead().title == "The Slip" && p.lead().artist == "Nine Inch Nails" && p.lead().release == "70", "a pasted record link opens its songs: " + p.lead().display()); shot (*ed, "dc-link.png");
+        d.rarity.setSelectedId (3); d.query.setText ("https://www.discogs.com/search?q=funk&type=release&style_exact=Soul&style_exact=Rhythm+%26+Blues&decade=1970&format_name_exact=Vinyl&size_exact=7%22&country_exact=US&sort=want%2Cdesc"); d.next.onClick(); check (waitFor ([&] { return ! p.busy; }, 20000) && p.results().size() == 2 && p.results()[0].id == "3", "a pasted search link lists the same records in the same order: " + p.status()); d.rarity.setSelectedId (1);
+        d.query.setText ("https://www.discogs.com/artist/1"); d.next.onClick(); check (p.statusIsError() && ! p.busy, "other Discogs pages are explained: " + p.status());
+        f = d.filter(); f.text = "songs only"; p.dig (DigSource::Discogs, f); waitFor ([&] { return ! p.busy; }, 20000);
         std::cout << "Songs\n"; p.openResult (p.results()[0]); check (waitFor ([&] { return ! p.busy; }, 20000) && p.songs().size() == 3, juce::String (p.songs().size()) + " songs listed: " + p.status()); const auto songs = p.songs(); shot (*ed, "dc-songs.png");
         if (songs.size() == 3)
         {

@@ -7,6 +7,7 @@
 #endif
 #include "WebmOpus.h"
 #include "Song.h"
+#include <thread>
 #include <vector>
 
 namespace webm
@@ -58,11 +59,11 @@ static bool readPackets (const juce::File& f, Packets& p)
     return opus && ! p.at.empty() && (p.channels == 1 || p.channels == 2);
 }
 
-struct Feed { const Packets& p; size_t next = 0; AudioStreamPacketDescription desc {}; };
+struct Feed { const Packets& p; size_t next = 0, end = 0; AudioStreamPacketDescription desc {}; };
 static OSStatus feed (AudioConverterRef, UInt32* count, AudioBufferList* io, AudioStreamPacketDescription** desc, void* user)
 {
     auto& f = *static_cast<Feed*> (user);
-    if (f.next >= f.p.at.size()) { *count = 0; io->mBuffers[0].mDataByteSize = 0; return noErr; }
+    if (f.next >= f.end) { *count = 0; io->mBuffers[0].mDataByteSize = 0; return noErr; }
     const auto [start, bytes] = f.p.at[f.next++];
     io->mNumberBuffers = 1; io->mBuffers[0].mNumberChannels = (UInt32) f.p.channels; io->mBuffers[0].mDataByteSize = (UInt32) bytes;
     io->mBuffers[0].mData = const_cast<char*> (static_cast<const char*> (f.p.data.getData()) + start);
@@ -70,7 +71,7 @@ static OSStatus feed (AudioConverterRef, UInt32* count, AudioBufferList* io, Aud
     *count = 1; return noErr;
 }
 
-static bool decode (const Packets& p, const std::function<bool (const float*, int)>& sink)
+static bool decode (const Packets& p, size_t first, size_t last, const std::function<bool (const float*, int)>& sink)
 {
     AudioStreamBasicDescription in {}, out {};
     in.mFormatID = kAudioFormatOpus; in.mSampleRate = 48000; in.mChannelsPerFrame = (UInt32) p.channels; in.mFramesPerPacket = 960;
@@ -78,7 +79,7 @@ static bool decode (const Packets& p, const std::function<bool (const float*, in
     out.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked; out.mFramesPerPacket = 1; out.mBytesPerFrame = out.mBytesPerPacket = 4 * out.mChannelsPerFrame;
     AudioConverterRef c = nullptr; if (AudioConverterNew (&in, &out, &c) != noErr) return false;
     UInt32 finest = kAudioConverterSampleRateConverterComplexity_Mastering; AudioConverterSetProperty (c, kAudioConverterSampleRateConverterComplexity, sizeof (finest), &finest);
-    Feed f { p }; std::vector<float> buf (8192 * (size_t) p.channels); bool ok = true;
+    Feed f { p, first, last }; std::vector<float> buf (8192 * (size_t) p.channels); bool ok = true;
     for (;;)
     {
         AudioBufferList l; l.mNumberBuffers = 1; l.mBuffers[0] = { (UInt32) p.channels, (UInt32) (buf.size() * 4), buf.data() };
@@ -94,9 +95,22 @@ bool toFlac (const juce::File& src, const juce::File& dst, const std::function<b
 {
     Packets p; if (! readPackets (src, p)) return false;
     // Straight to the plugin's own sample rate, so nothing has to convert it again.
-    const double expected = (double) p.at.size() * 960 * kSongSR / 48000; std::vector<float> song; song.reserve ((size_t) ((expected + 9600) * p.channels));
-    if (! decode (p, [&] (const float* d, int n) { song.insert (song.end(), d, d + n * p.channels); return ! stop(); })) return false;
-    const auto total = (juce::int64) (song.size() / (size_t) p.channels); if (std::abs ((double) total - expected) > 4800) return false;
+    // In parts, side by side. Each starts a second early, for the decoder to settle, and runs a little over; 960 samples become exactly 882.
+    const size_t packets = p.at.size(), ch = (size_t) p.channels, parts = juce::jlimit ((size_t) 1, (size_t) juce::jlimit (1, 8, juce::SystemStats::getNumPhysicalCpus()), packets / 500);
+    static_assert (kSongSR == 44100.0); constexpr size_t each = 882, early = 50, over = 5; const auto total = (juce::int64) (packets * each);
+    std::vector<float> song (packets * each * ch); std::vector<char> good (parts, 0); std::vector<std::thread> crew;
+    for (size_t k = 0; k < parts; ++k) crew.emplace_back ([&, k]
+    {
+        const size_t a = packets * k / parts, b = packets * (k + 1) / parts, from = a > early ? a - early : 0; size_t at = from * each * ch; const size_t lo = a * each * ch, hi = b * each * ch;
+        const bool ok = decode (p, from, juce::jmin (packets, b + over), [&] (const float* d, int n)
+        {
+            for (size_t i = 0, m = (size_t) n * ch; i < m; ++i, ++at) if (at >= lo && at < hi) song[at] = d[i];
+            return ! stop();
+        });
+        good[k] = ok && (at >= hi || (k + 1 == parts && at + 4800 * ch > hi));
+    });
+    for (auto& t : crew) t.join();
+    for (auto g : good) if (! g) return false;
     // Decoded peaks can go past full scale. Turn the whole song down just enough not to clip.
     float peak = 0; for (auto x : song) peak = juce::jmax (peak, std::abs (x));
     const float gain = peak > 0.999f ? 0.999f / peak : 1.0f;

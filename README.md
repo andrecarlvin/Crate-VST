@@ -1,6 +1,6 @@
 # Crate-VST
 
-**Crate Seven 1.5.0** is a crate-digging sampler plugin. It finds or loads a song, splits it into vocals, drums, bass and music, and puts seven chops on playable pads in time with your project.
+**Crate Seven 1.6.0** is a crate-digging sampler plugin. It finds or loads a song, splits it into vocals, drums, bass and music, and puts seven chops on playable pads in time with your project.
 
 ## Install on a Mac
 
@@ -11,11 +11,12 @@
 
 How to use it, the optional studio stems and YouTube setup, and how to build it: [Crate Seven source/README.md](Crate%20Seven%20source/README.md).
 
-## New in 1.5.0
+## New in 1.6.0
 
-- Shows each song's time, beats (4/4 or 3/4), tempo and key, with its key wheel code (8A, 8B and so on). Key and tempo detection are rebuilt and much more accurate.
-- **My folder** can be searched by tempo, key and words, and finds keys that mix. **Match this song** does it from the song that's loaded.
-- Chops start on the bar, snap to the actual hit and favour passages that repeat cleanly.
-- Studio stems reach the first pads several times sooner.
+- **Discogs website link**: open your search on discogs.com from the plugin, filter it there, then paste the page's link back to list the same records. Links to a single record work too.
+- **Find official audio** swaps a YouTube grab for the record label's own upload of the same recording, when there is one.
+- Audio stays in 32-bit floating point inside the plugin and is saved at 24-bit. The four studio stems now add up exactly to the original song, and drums and music are separated a little more cleanly.
+- Songs from YouTube load a little faster, and the first studio pad arrives sooner when the plugin window has been open for a moment.
+- Fixes: a pad waiting for the beat no longer cuts the others off early, sequencer MIDI ends its notes, reversed loops don't click, and turning studio stems off takes effect at once.
 
-Since the first upload: YouTube grab and slice, studio stem mixer with mute, solo and level, Discogs search by decade, and studio stems that reach the pads first.
+Since the first upload: YouTube grab and slice, studio stem mixer with mute, solo and level, Discogs search by decade, time, beats, tempo and key for every song, tempo and key search in My folder, and tighter chops.

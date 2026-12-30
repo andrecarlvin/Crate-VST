@@ -105,7 +105,7 @@ struct DigPanel : juce::Component, juce::ListBoxModel
     CrateSevenEditor& ed; int source = 0; bool showKept = false; juce::String typed[3];     // what is in the box for Discogs, YouTube and My folder
     int box() const { return source == 1 ? 0 : source == 3 ? 1 : 2; }
     juce::Array<RecordInfo> rows;
-    juce::TextButton src[4] { juce::TextButton ("Free audio"), juce::TextButton ("Discogs"), juce::TextButton ("My folder"), juce::TextButton ("YouTube") }, paste { "Paste link and grab" }, next { "Next record" }, tabFound { "Found" }, tabKept { "Kept" }, back { "Back to records" }, choose { "Choose folder" }, match { "Match this song" };
+    juce::TextButton src[4] { juce::TextButton ("Free audio"), juce::TextButton ("Discogs"), juce::TextButton ("My folder"), juce::TextButton ("YouTube") }, paste { "Paste link and grab" }, next { "Next record" }, tabFound { "Found" }, tabKept { "Kept" }, back { "Back to records" }, choose { "Choose folder" }, match { "Match this song" }, site { "Open Discogs search" };
     juce::TextEditor query; juce::ComboBox style, country, from, to, rarity; juce::ListBox list { {}, this }; std::unique_ptr<juce::FileChooser> chooser;
 };
 
@@ -121,7 +121,7 @@ struct MainView : juce::Component
     explicit MainView (CrateSevenEditor&); void paint (juce::Graphics&) override; void resized() override; void refresh();
     CrateSevenEditor& ed; CrateSevenProcessor& p; juce::AudioProcessorValueTreeState& s;
     static constexpr int readout = 270; DigPanel dig; WaveView wave; SeqView seq; juce::OwnedArray<PadView> pads; juce::OwnedArray<StemRow> stems; SettingsPanel settings;
-    juce::TextButton prev { "Back" }, fwd { "Forward" }, keep { "Keep" }, link { "Record page" }, video { "Listen" }, findFree { "Find free audio" }, half { "/2" }, twice { "x2" }, shorter { "Shorter" }, longer { "Longer" }, fresh { "New chops" }, pagePads { "Pads" }, pageSeq { "Sequencer" }, gear { "Settings" }, play { "Play" }, clear { "Clear" };
+    juce::TextButton prev { "Back" }, fwd { "Forward" }, keep { "Keep" }, link { "Record page" }, video { "Listen" }, findFree { "Find free audio" }, official { "Find official audio" }, half { "/2" }, twice { "x2" }, shorter { "Shorter" }, longer { "Longer" }, fresh { "New chops" }, pagePads { "Pads" }, pageSeq { "Sequencer" }, gear { "Settings" }, play { "Play" }, clear { "Clear" };
     Switch sync, tape, loop, gate, choke, keysMode, lockStems, seqOn; Knob bpm, pitch, tilt, gain; Picker keylock, launch, seqRate;
     DragChip take, sequence, allPads, padStems, songStems; juce::TextButton saveAll { "Save all" }; bool kept = false, seqPage = false;
     juce::Rectangle<int> card, tempoBox, keyBox, pitchBox, stemBadge;

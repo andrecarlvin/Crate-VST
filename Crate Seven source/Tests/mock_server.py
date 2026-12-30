@@ -21,7 +21,12 @@ class H(BaseHTTPRequestHandler):
             assert self.path.endswith('/side%20one/01%20night%20bus%20%26%20more.mp3'), self.path
             return self.send(mp3, 200, 'audio/mpeg')
         if self.headers.get('Authorization') != 'Discogs token=abc': return self.send({'message': 'no'}, 401)
+        if u.path == '/masters/7': return self.send({'main_release': 70})
         if u.path == '/database/search':
+            if 'format' in q:       # a pasted search link
+                assert {k: v[0] for k, v in q.items()} == {'type': 'release', 'per_page': '100', 'page': '1', 'q': 'funk', 'style': 'Soul,Rhythm & Blues', 'year': '1970-1979', 'format': 'Vinyl,7"', 'country': 'US', 'sort': 'want', 'sort_order': 'desc'}, q
+                r = lambda i, h: {'id': i, 'title': 'Funk %d - Album' % i, 'year': '1974', 'uri': '/release/%d' % i, 'community': {'have': h, 'want': 5}}
+                return self.send({'pagination': {'pages': 1}, 'results': [r(3, 1), r(4, 9000)]})
             if 'q' in q and q['q'][0] == 'songs only': return self.send({'pagination': {'pages': 1}, 'results': []})
             if 'q' in q or 'track' in q:
                 x = lambda i, m, y, t: {'id': i, 'master_id': m, 'title': t, 'year': y, 'country': 'US', 'style': ['Industrial'], 'uri': '/release/%d' % i, 'community': {'have': 900, 'want': 5}}
@@ -31,7 +36,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == '/releases/70':
             a = [{'name': 'Nine Inch Nails', 'join': ''}]
             return self.send({'artists': a, 'videos': [{'uri': 'https://www.youtube.com/watch?v=aaaaaaaaaaa', 'title': 'Nine Inch Nails - Discipline', 'duration': 259}],
-                'tracklist': [{'type_': 'heading', 'title': 'Side A'}, {'type_': 'track', 'position': 'A1', 'title': 'Discipline', 'duration': '4:19'},
+                'title': 'The Slip', 'year': 2008, 'country': 'US', 'uri': 'https://www.discogs.com/release/70', 'tracklist': [{'type_': 'heading', 'title': 'Side A'}, {'type_': 'track', 'position': 'A1', 'title': 'Discipline', 'duration': '4:19'},
                               {'type_': 'index', 'title': 'Suite', 'sub_tracks': [{'type_': 'track', 'title': 'Corona Radiata', 'duration': '7:33'}]},
                               {'type_': 'track', 'title': 'Zqxv Unfindable Wibble Song', 'duration': '3:00', 'artists': [{'name': 'Qwxz Nobody (3)', 'join': '&'}, {'name': 'Someone*', 'join': ''}]}]})
         if u.path.startswith('/releases/'): return self.send({'videos': [{'uri': 'https://example.com/v'}]})

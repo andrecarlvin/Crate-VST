@@ -198,11 +198,11 @@ static juce::Array<VideoRef> list (const juce::StringArray& args, bool official,
     return out;
 }
 
-juce::Array<VideoRef> findSong (const RecordInfo& song, juce::String& error, const std::function<bool()>& stop)
+juce::Array<VideoRef> findSong (const RecordInfo& song, juce::String& error, const std::function<bool()>& stop, bool officialOnly)
 {
     if (findYtDlp() == juce::File()) { error = setupHint; return {}; }
     // Remember what was found, so picking the same song again is quick.
-    static juce::CriticalSection lock; static std::map<juce::String, juce::Array<VideoRef>> before; const auto key = song.artist + "\n" + song.title + "\n" + juce::String (song.seconds);
+    static juce::CriticalSection lock; static std::map<juce::String, juce::Array<VideoRef>> before; const auto key = song.artist + "\n" + song.title + "\n" + juce::String (song.seconds) + (officialOnly ? " official" : "");
     { const juce::ScopedLock l (lock); if (auto it = before.find (key); it != before.end()) return it->second; }
     juce::String log; int code = 0, worst = 0; juce::Array<VideoRef> found;
     const bool various = wordsOf (song.artist).contains ("various"); const auto words = ((various ? juce::String() : eitherWay (song.artist)[0] + " ") + mainTitle (eitherWay (song.title)[0])).trim().substring (0, 200);
@@ -231,10 +231,10 @@ juce::Array<VideoRef> findSong (const RecordInfo& song, juce::String& error, con
     const double sure = song.seconds > 0 ? 9.5 : 7.5;
     if (best() < sure)
     {
-        found.addArray (list ({ "--flat-playlist", "--", "ytsearch15:" + words }, false, log, worst, stop));
+        if (! officialOnly) found.addArray (list ({ "--flat-playlist", "--", "ytsearch15:" + words }, false, log, worst, stop));
         if (worst == -2) { error = "Cancelled."; return {}; }
         fitting.remove (0);
-        if (! fitting.isEmpty() && best() < sure - 1.5) { found.addArray (closer (fitting, log, code)); if (code == -2) { error = "Cancelled."; return {}; } }
+        if (! fitting.isEmpty() && (officialOnly || best() < sure - 1.5)) { found.addArray (closer (fitting, log, code)); if (code == -2) { error = "Cancelled."; return {}; } }
     }
     found.addArray (song.videos);
 

@@ -30,11 +30,10 @@ inline const char* noteName (int k) { static const char* n[] { "C","C#","D","D#"
 
 struct Pcm
 {
-    std::vector<int16_t> d;                  // interleaved stereo
+    std::vector<float> d;                    // interleaved stereo
     double fileSeconds = 0;                  // the whole file, which can be longer than what is kept here
     int frames() const { return (int) (d.size() / 2); }
-    float get (int ch, int i) const { return (i < 0 || i >= frames()) ? 0.0f : d[(size_t) i * 2 + (size_t) ch] * (1.0f / 32767.0f); }
-    static int16_t enc (float v) { return (int16_t) juce::roundToInt (juce::jlimit (-1.0f, 1.0f, v) * 32767.0f); }
+    float get (int ch, int i) const { return (i < 0 || i >= frames()) ? 0.0f : d[(size_t) i * 2 + (size_t) ch]; }
 };
 using PcmPtr = std::shared_ptr<Pcm>;
 
@@ -113,6 +112,7 @@ struct Song
     double seconds() const { return frames() / kSongSR; }
     int stemQuality (double from, double to) const    // 0 not split, 1 quick, 2 studio, 3 finest
     {
+        from = juce::jmax (0.0, from); to = juce::jmin (seconds(), to);
         for (auto& r : ready) if (from >= r.first && to <= r.second) return readyQuality;
         return hasStems ? (bestStems ? 3 : neuralStems ? 2 : 1) : 0;
     }

@@ -19,7 +19,7 @@ juce::Array<RecordInfo> search (const juce::String& words, juce::String& error, 
 
 // Finds one song. Returns the matches worth trying, best first; empty if nothing is close enough.
 // The song's title, artist and seconds (0 if unknown) say what to look for; song.videos can suggest some to consider.
-juce::Array<VideoRef> findSong (const RecordInfo& song, juce::String& error, const std::function<bool()>& shouldStop);
+juce::Array<VideoRef> findSong (const RecordInfo& song, juce::String& error, const std::function<bool()>& shouldStop, bool officialOnly = false);
 juce::StringArray wordsOf (const juce::String&);                 // lower case, without accents or punctuation
 double matchScore (const VideoRef&, const RecordInfo& song);     // 0 or less: not the same recording
 

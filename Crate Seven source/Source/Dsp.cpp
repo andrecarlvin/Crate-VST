@@ -79,8 +79,8 @@ PcmPtr decode (const juce::File& file, juce::String& error, double maxSeconds)
     p->d.resize ((size_t) m * 2);
     for (int c = 0; c < 2; ++c)
     {
-        if (std::abs (step - 1.0) < 1e-9) for (int i = 0; i < m; ++i) p->d[(size_t) i * 2 + (size_t) c] = Pcm::enc (b.getSample (c, i));
-        else { auto v = resample (b.getReadPointer (c), n, 0, step, m); for (int i = 0; i < m; ++i) p->d[(size_t) i * 2 + (size_t) c] = Pcm::enc (v[(size_t) i]); }
+        if (std::abs (step - 1.0) < 1e-9) for (int i = 0; i < m; ++i) p->d[(size_t) i * 2 + (size_t) c] = b.getSample (c, i);
+        else { auto v = resample (b.getReadPointer (c), n, 0, step, m); for (int i = 0; i < m; ++i) p->d[(size_t) i * 2 + (size_t) c] = v[(size_t) i]; }
     }
     return p;
 }
@@ -107,32 +107,38 @@ struct Flux { std::vector<float> all, low; double rate = kSongSR / kHop; };
 static Flux onsetFlux (const Pcm& p, int from = 0, int count = -1)
 {
     constexpr int order = 10, N = 1 << order, bands = 36;
-    juce::dsp::FFT fft (order); static const auto win = hann (N);
+    static const auto win = hann (N);
     if (count < 0) count = p.frames();
     const int frames = juce::jmax (0, count / kHop);
     std::array<int, bands + 1> edge {};
     for (int b = 0; b <= bands; ++b)
         edge[(size_t) b] = juce::jmax (b + 1, (int) (45.0 * std::pow (15000.0 / 45.0, b / (double) bands) * N / kSongSR));
     Flux f; f.all.assign ((size_t) frames, 0); f.low = f.all;
-    std::array<float, bands> prev {}; std::vector<float> buf (2 * N);
-    for (int i = 0; i < frames; ++i)
+    auto part = [&] (int first, int last)
     {
-        std::fill (buf.begin(), buf.end(), 0.0f);
-        const int s = from + i * kHop - N / 2;
-        for (int k = 0; k < N; ++k) buf[(size_t) k] = 0.5f * (p.get (0, s + k) + p.get (1, s + k)) * win[(size_t) k];
-        fft.performFrequencyOnlyForwardTransform (buf.data(), true);
-        float sum = 0, low = 0;
-        for (int b = 0; b < bands; ++b)
+        juce::dsp::FFT fft (order); std::array<float, bands> prev {}; std::vector<float> buf (2 * N); const int from0 = juce::jmax (0, first - 1);
+        for (int i = from0; i < last; ++i)
         {
-            float e = 0; const int a = edge[(size_t) b], z = juce::jmax (a + 1, edge[(size_t) b + 1]);
-            for (int k = a; k < z; ++k) e += buf[(size_t) k] * buf[(size_t) k];
-            const float l = std::log (1.0f + 10.0f * std::sqrt (e / (float) (z - a)));
-            const float d = i > 0 ? juce::jmax (0.0f, l - prev[(size_t) b]) : 0.0f;
-            sum += d; if (b < 9) low += d;
-            prev[(size_t) b] = l;
+            std::fill (buf.begin(), buf.end(), 0.0f);
+            const int s = from + i * kHop - N / 2;
+            for (int k = 0; k < N; ++k) buf[(size_t) k] = 0.5f * (p.get (0, s + k) + p.get (1, s + k)) * win[(size_t) k];
+            fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+            float sum = 0, low = 0;
+            for (int b = 0; b < bands; ++b)
+            {
+                float e = 0; const int a = edge[(size_t) b], z = juce::jmax (a + 1, edge[(size_t) b + 1]);
+                for (int k = a; k < z; ++k) e += buf[(size_t) k] * buf[(size_t) k];
+                const float l = std::log (1.0f + 10.0f * std::sqrt (e / (float) (z - a)));
+                const float d = i > from0 ? juce::jmax (0.0f, l - prev[(size_t) b]) : 0.0f;
+                sum += d; if (b < 9) low += d;
+                prev[(size_t) b] = l;
+            }
+            if (i >= first) { f.all[(size_t) i] = sum / bands; f.low[(size_t) i] = low / 9; }
         }
-        f.all[(size_t) i] = sum / bands; f.low[(size_t) i] = low / 9;
-    }
+    };
+    const int parts = juce::jlimit (1, 4, frames / 5000); std::vector<std::thread> crew;
+    for (int k = 1; k < parts; ++k) crew.emplace_back (part, (int) ((juce::int64) frames * k / parts), (int) ((juce::int64) frames * (k + 1) / parts));
+    part (0, frames / parts); for (auto& t : crew) t.join();
     return f;
 }
 
@@ -515,7 +521,7 @@ bool quickStems (const Pcm& p, std::array<PcmPtr, kStems>& out, const Progress& 
     for (int k = 0; k < kStems; ++k)
     {
         out[(size_t) k] = std::make_shared<Pcm>(); auto& d = out[(size_t) k]->d; d.resize ((size_t) n * 2);
-        for (size_t i = 0; i < d.size(); ++i) d[i] = Pcm::enc (acc[(size_t) k][i]);
+        for (size_t i = 0; i < d.size(); ++i) d[i] = acc[(size_t) k][i];
         std::vector<float>().swap (acc[(size_t) k]);
     }
     return true;
@@ -571,7 +577,7 @@ std::shared_ptr<RenderedPad> renderPad (const Song& s, const PadSpec& p, const R
     const double pre = 0.002;                                                       // keep the very front of the transient
 
     std::vector<std::vector<float>> chans;
-    const double start = (t0 - pre) * kSongSR;
+    const double start = (t0 - pre - (p.reverse ? out->tail / r.sampleRate * speed : 0)) * kSongSR;      // backwards, the loop blends into what came before the chop
     const int srcN = (int) std::ceil ((total / r.sampleRate) * speed * kSongSR) + 64;
     const int first = (int) std::floor (start) - 64;
     for (int k = 0; k < parts; ++k)
@@ -608,7 +614,7 @@ std::shared_ptr<RenderedPad> renderPad (const Song& s, const PadSpec& p, const R
     {
         auto& b = out->stem[(size_t) k]; b.setSize (2, total);
         for (int c = 0; c < 2; ++c) b.copyFrom (c, 0, chans[(size_t) (k * 2 + c)].data(), total);
-        if (p.reverse) for (int c = 0; c < 2; ++c) { auto* d = b.getWritePointer (c); std::reverse (d, d + out->length); for (int i = 0; i < out->tail; ++i) d[out->length + i] = d[i]; }
+        if (p.reverse) for (int c = 0; c < 2; ++c) { auto* d = b.getWritePointer (c); std::reverse (d, d + total); }
     }
     return out;
 }

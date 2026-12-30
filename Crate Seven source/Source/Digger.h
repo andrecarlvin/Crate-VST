@@ -15,6 +15,16 @@ struct DigFilter
 // Reads what someone typed into the My folder box: "120 Am", "8A", "90-100 bpm soul". Whatever isn't a tempo or key stays in f.text.
 void readSearch (const juce::String& typed, DigFilter&);
 
+// A link copied from discogs.com: a search with its filters, or one record.
+struct DiscogsLink
+{
+    bool isLink = false;                          // it points at discogs.com
+    bool isSearch = false; juce::StringPairArray search; int page = 1;      // what to ask the Discogs API for
+    juce::String record;                          // a release number, or "m" and a master number
+};
+DiscogsLink readDiscogsLink (const juce::String&);
+juce::URL discogsPage (const DigFilter&);         // the same search on the website
+
 // All calls block; run them off the message thread.
 class Digger
 {

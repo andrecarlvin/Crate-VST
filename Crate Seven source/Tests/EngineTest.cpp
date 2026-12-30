@@ -31,8 +31,8 @@ static Parts makeSong (double bpm, double secs, double offset, double drift, int
     }
     return s;
 }
-static PcmPtr toPcm (const std::vector<float>& v) { auto p = std::make_shared<Pcm>(); for (auto x : v) p->d.push_back (Pcm::enc (x)); return p; }
-static double corr (const Pcm& a, const std::vector<float>& b) { double ab = 0, aa = 0, bb = 0; for (size_t i = 0; i < a.d.size(); ++i) { const double x = a.d[i] / 32767.0, y = b[i]; ab += x * y; aa += x * x; bb += y * y; } return ab / std::sqrt (aa * bb + 1e-12); }
+static PcmPtr toPcm (const std::vector<float>& v) { auto p = std::make_shared<Pcm>(); for (auto x : v) p->d.push_back ((x)); return p; }
+static double corr (const Pcm& a, const std::vector<float>& b) { double ab = 0, aa = 0, bb = 0; for (size_t i = 0; i < a.d.size(); ++i) { const double x = a.d[i], y = b[i]; ab += x * y; aa += x * x; bb += y * y; } return ab / std::sqrt (aa * bb + 1e-12); }
 
 int main (int argc, char** argv)
 {
@@ -62,6 +62,8 @@ int main (int argc, char** argv)
         Song x; x.full = full; auto a = std::make_shared<Analysis>(); a->bpm = 100; for (int i = 0; i < 60; ++i) a->beats.push_back (0.3 + i * 0.6); x.an = a; PadSpec q; q.startBeat = 8; q.beats = 4; auto r = dsp7::renderPad (x, q, {}); int first = 0; while (first < r->length && std::abs (r->stem[0].getSample (0, first)) < 0.02f) ++first;
         check (first < 0.006 * 44100 && std::abs (r->length - 2.4 * 44100) < 200, "the pad sounds " + juce::String (first / 44.1, 1) + " ms after it is hit, and lasts exactly one bar");
         float jump = 0, usual = 0; for (int i = 1; i < r->length; ++i) usual = juce::jmax (usual, std::abs (r->stem[0].getSample (0, i) - r->stem[0].getSample (0, i - 1))); jump = std::abs (r->stem[0].getSample (0, r->length) - r->stem[0].getSample (0, 0)); check (jump <= usual, "the loop point has no click");
+        q.reverse = true; q.startBeat = 9.2; q.beats = 0.5; r = dsp7::renderPad (x, q, {}); const auto* d = r->stem[0].getReadPointer (0); usual = 0; for (int i = 1; i < r->length; ++i) usual = juce::jmax (usual, std::abs (d[i] - d[i - 1])); float differs = 0; for (int i = 0; i < r->tail; ++i) differs = juce::jmax (differs, std::abs (d[r->length + i] - d[i]));
+        check (std::abs (d[r->length] - d[r->length - 1]) <= usual && differs > 0.001f, "a backwards loop blends into what came before the chop");
     }
     std::cout << "Keys and search\n";
     {
@@ -87,7 +89,7 @@ int main (int argc, char** argv)
     const bool did = dsp7::quickStems (*song->full, song->stems, {}); check (did, "split 60 s in " + juce::String (nowS() - t, 1) + " s");
     song->hasStems = true; double worst = 0;
     for (size_t i = 0; i < song->full->d.size(); ++i) { double v = 0; for (auto& k : song->stems) v += k->d[i]; worst = juce::jmax (worst, std::abs (v - song->full->d[i])); }
-    check (worst < 8, "stems add back up to the original (worst error " + juce::String (worst) + " / 32767)");
+    check (worst < 1e-4, "stems add back up to the original (worst error " + juce::String (worst, 7) + ")");
     const double cd = corr (*song->stems[Drums], s.p[0]), cb = corr (*song->stems[Bass], s.p[1]), cm = corr (*song->stems[Music], s.p[2]);
     check (cd > 0.8 && cb > 0.8 && cm > 0.7, "similarity to the true parts: drums " + juce::String (cd, 2) + ", bass " + juce::String (cb, 2) + ", music " + juce::String (cm, 2));
 
@@ -98,7 +100,7 @@ int main (int argc, char** argv)
 
     std::cout << "Rendering\n";
     PadSpec ps; ps.startBeat = an->downbeat + 8; ps.beats = 4;
-    auto onsets = [&] (const RenderedPad& r) { Pcm p; for (int i = 0; i < r.length; ++i) for (int c = 0; c < 2; ++c) { float v = 0; for (int k = 0; k < (r.split ? 4 : 1); ++k) v += r.stem[(size_t) k].getSample (c, i); p.d.push_back (Pcm::enc (v * 0.7f)); } return p; };
+    auto onsets = [&] (const RenderedPad& r) { Pcm p; for (int i = 0; i < r.length; ++i) for (int c = 0; c < 2; ++c) { float v = 0; for (int k = 0; k < (r.split ? 4 : 1); ++k) v += r.stem[(size_t) k].getSample (c, i); p.d.push_back ((v * 0.7f)); } return p; };
     for (auto [bpm, st, sr, tape] : { std::tuple<double, int, double, bool> { 0, 0, 44100, false }, { 120, 0, 48000, false }, { 80, 3, 44100, false }, { 93, -5, 96000, false }, { 110, 0, 44100, true } })
     {
         dsp7::RenderSettings rs; rs.targetBpm = bpm; rs.semitones = st; rs.sampleRate = sr; rs.tape = tape; t = nowS();
@@ -110,7 +112,7 @@ int main (int argc, char** argv)
         if (st == 3 || bpm == 0)
         {
             auto p = onsets (*r); Analysis flat; flat.bpm = bpm > 0 ? bpm : an->bpm; for (int i = 0; i < 10; ++i) flat.beats.push_back (i * 60 / flat.bpm);
-            auto bp = std::make_shared<Pcm>(); for (int i = 0; i < r->length; ++i) for (int c = 0; c < 2; ++c) bp->d.push_back (Pcm::enc (r->stem[Bass].getSample (c, i)));
+            auto bp = std::make_shared<Pcm>(); for (int i = 0; i < r->length; ++i) for (int c = 0; c < 2; ++c) bp->d.push_back ((r->stem[Bass].getSample (c, i)));
             auto bn = dsp7::bassNotes (*bp, flat, 0, 4); const int expect = chordRoots[2] - 24 + st;
             juce::String l; for (auto& x : bn) l << x.note << " "; check (! bn.empty() && bn[0].note == expect, "bass pitch after render: " + l + "(expected " + juce::String (expect) + " first)");
         }

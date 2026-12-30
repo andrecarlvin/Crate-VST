@@ -11,7 +11,14 @@ static void shot (CrateSevenEditor& e, const juce::String& f) { pump (400); auto
 
 int main (int argc, char** argv)
 {
-    juce::ScopedJuceInitialiser_GUI gui; const juce::String id ("aqz-KE-bpKQ");      // Big Buck Bunny, Blender Foundation, CC BY
+    juce::ScopedJuceInitialiser_GUI gui;
+    if (argc == 3 && juce::String (argv[1]) == "official")            // loads a video, then swaps it for the label's own upload
+    {
+        auto pp = std::make_unique<CrateSevenProcessor>(); auto& p = *pp; p.setPlayConfigDetails (0, 2, 48000, 512); p.prepareToPlay (48000, 512); p.prefs->setValue ("neural", false); std::unique_ptr<CrateSevenEditor> ed (static_cast<CrateSevenEditor*> (p.createEditor()));
+        p.grabYouTube (argv[2]); waitFor ([&] { return p.song() && ! p.busy; }, 120000); if (! p.song()) { std::cout << p.status() << std::endl; return 1; } const auto was = p.song(); std::cout << was->info.display() << " " << was->info.id << " " << was->full->fileSeconds << " s" << std::endl; shot (*ed, "yt-official.png");
+        p.findOfficial(); waitFor ([&] { return ! p.busy; }, 120000); std::cout << p.song()->info.display() << " " << p.song()->info.id << " " << p.song()->full->fileSeconds << " s. " << p.status() << std::endl; return 0;
+    }
+ const juce::String id ("aqz-KE-bpKQ");      // Big Buck Bunny, Blender Foundation, CC BY
     std::cout << "Links\n";
     for (auto* s : { "https://www.youtube.com/watch?v=aqz-KE-bpKQ", "https://youtu.be/aqz-KE-bpKQ?si=abc&t=10", "youtube.com/watch?list=PL1&v=aqz-KE-bpKQ&index=2", " https://m.youtube.com/watch?v=aqz-KE-bpKQ#x ", "https://music.youtube.com/watch?v=aqz-KE-bpKQ", "https://www.youtube.com/shorts/aqz-KE-bpKQ?feature=share", "http://youtube.com/live/aqz-KE-bpKQ" })
         check (yt::looksLikeLink (s) && yt::videoId (s) == id, juce::String (s).trim());

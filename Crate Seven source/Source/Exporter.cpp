@@ -22,8 +22,8 @@ bool writeWav (const juce::File& file, const juce::AudioBuffer<float>& b, int fr
         meta.set (juce::WavAudioFormat::acidNumerator, "4"); meta.set (juce::WavAudioFormat::acidDenominator, "4");
         meta.set (juce::WavAudioFormat::acidTempo, juce::String (bpm, 4));
     }
-    juce::WavAudioFormat wav;
-    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (out.get(), sr, (unsigned int) b.getNumChannels(), 24, meta, 0));
+    juce::WavAudioFormat wav;                            // 24-bit, or floating point where 24-bit would clip
+    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (out.get(), sr, (unsigned int) b.getNumChannels(), b.getMagnitude (0, frames) > 1.0f ? 32 : 24, meta, 0));
     if (w == nullptr) return false;
     out.release();
     return w->writeFromAudioSampleBuffer (b, 0, frames);

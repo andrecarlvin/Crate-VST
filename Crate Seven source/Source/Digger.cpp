@@ -7,7 +7,7 @@
 #include <map>
 #include <thread>
 
-static const char* userAgent = "User-Agent: CrateSeven/1.5 (audio plugin)";
+static const char* userAgent = "User-Agent: CrateSeven/1.6 (audio plugin)";
 
 juce::var Digger::getJson (const juce::URL& url, const juce::String& headers, juce::String& error, const juce::String& site)
 {
@@ -18,6 +18,7 @@ juce::var Digger::getJson (const juce::URL& url, const juce::String& headers, ju
     if (in == nullptr)          { error = "Couldn't reach " + site + ". Check your internet connection."; return {}; }
     if (status == 401 || status == 403) { error = site + " didn't accept the request. Check your token in Settings."; return {}; }
     if (status == 429)          { error = site + " is limiting requests. Wait a minute, then dig again."; return {}; }
+    if (status == 404)          { error = "That page isn't on " + site + "."; return {}; }
     if (status >= 400)          { error = site + " returned an error (" + juce::String (status) + "). Try again shortly."; return {}; }
     auto v = juce::JSON::parse (in->readEntireStreamAsString());
     if (! v.isObject()) error = site + " sent a reply that couldn't be read. Try again.";
@@ -44,14 +45,63 @@ juce::String Digger::cleanName (juce::String s)
     return s.trim();
 }
 
-juce::Array<RecordInfo> Digger::searchDiscogs (const DigFilter& f, juce::String& error, juce::Random& rng)
+DiscogsLink readDiscogsLink (const juce::String& typed)
 {
-    juce::Array<RecordInfo> out; const auto words = f.text.trim();
+    DiscogsLink l; auto t = typed.trim(); if (! t.startsWithIgnoreCase ("http://") && ! t.startsWithIgnoreCase ("https://")) t = "https://" + t;
+    const juce::URL u (t.upToFirstOccurrenceOf ("#", false, false)); const auto host = u.getDomain().toLowerCase(); if (host != "discogs.com" && ! host.endsWith (".discogs.com")) return l;
+    l.isLink = true; const auto path = juce::StringArray::fromTokens (u.getSubPath (false), "/", "");
+    for (int i = 0; i < path.size(); ++i)                                       // may start with a language, and old links with the record's name
+    {
+        const auto n = path[i + 1].initialSectionContainingOnly ("0123456789");
+        if ((path[i] == "release" || path[i] == "master") && n.isNotEmpty()) { l.record = (path[i] == "master" ? "m" : "") + n; return l; }
+        l.isSearch = l.isSearch || path[i] == "search";
+    }
+    if (! l.isSearch) return l;
+
+    const juce::StringArray same { "q", "title", "release_title", "artist", "anv", "label", "credit", "track", "catno", "barcode", "contributor", "submitter", "genre", "style", "country", "year", "format" };
+    auto add = [&] (const juce::String& k, const juce::String& v) { const auto had = l.search[k]; l.search.set (k, had.isEmpty() ? v : had + "," + v); };
+    juce::String decade; int number = 1, perPage = 25;
+    for (int i = 0; i < u.getParameterNames().size(); ++i)
+    {
+        const auto name = u.getParameterNames()[i], value = u.getParameterValues()[i].trim(), plain = name.endsWith ("_exact") ? name.dropLastCharacters (6) : name; if (value.isEmpty()) continue;
+        if (same.contains (plain)) add (plain, value);
+        else if (plain == "decade") decade = value;
+        else if (name == "sort") { l.search.set ("sort", value.upToFirstOccurrenceOf (",", false, false)); l.search.set ("sort_order", value.endsWith (",asc") ? "asc" : "desc"); }
+        else if (name == "page") number = juce::jlimit (1, 400, value.getIntValue());
+        else if (name == "limit") perPage = juce::jlimit (1, 250, value.getIntValue());
+        else if (name.endsWith ("_exact")) add ("format", value);               // size, speed, channels and so on are all "format" to the API
+    }
+    if (const int y = decade.getIntValue(); y > 0 && l.search["year"].isEmpty()) l.search.set ("year", juce::String (y) + "-" + juce::String (y + 9));
+    l.page = juce::jmin (100, (number - 1) * perPage / 100 + 1);                // we ask for 100 at a time; the API stops at 10,000
+    return l;
+}
+
+juce::URL discogsPage (const DigFilter& f)
+{
+    if (const auto t = f.text.trim(); readDiscogsLink (t).isLink) return juce::URL (t.startsWithIgnoreCase ("http") ? t : "https://" + t);
+    auto u = juce::URL ("https://www.discogs.com/search").withParameter ("type", "release");
+    if (f.text.trim().isNotEmpty()) u = u.withParameter ("q", f.text.trim());
+    if (f.style.isNotEmpty())       u = u.withParameter ("style_exact", f.style);
+    if (f.country.isNotEmpty())     u = u.withParameter ("country_exact", f.country);
+    if (f.yearFrom > 0 && f.yearTo == f.yearFrom + 9) u = u.withParameter ("decade", juce::String (f.yearFrom));      // the site can only pick one decade
+    return u;
+}
+
+juce::Array<RecordInfo> Digger::searchDiscogs (const DigFilter& asked, juce::String& error, juce::Random& rng)
+{
+    juce::Array<RecordInfo> out; const auto words = asked.text.trim(); const auto link = readDiscogsLink (words);
+    auto f = asked; if (link.isLink) f = {};                                    // the link brings its own filters
     if (discogsToken.trim().isEmpty()) { error = "Discogs needs a free access token. Add yours in Settings."; return out; }
     const auto auth = "Authorization: Discogs token=" + discogsToken.trim();
     auto make = [&] (int page, int year, const char* wordsField)
     {
         juce::URL u (discogsBase + "/database/search");
+        if (link.isLink)
+        {
+            u = u.withParameter ("type", "release").withParameter ("per_page", "100").withParameter ("page", juce::String (link.page));
+            for (auto& k : link.search.getAllKeys()) u = u.withParameter (k, link.search[k]);
+            return u;
+        }
         u = u.withParameter ("type", "release").withParameter ("per_page", words.isEmpty() ? "50" : "100").withParameter ("page", juce::String (page));
         if (f.style.isNotEmpty())   u = u.withParameter ("style", f.style);
         if (f.country.isNotEmpty()) u = u.withParameter ("country", f.country);
@@ -68,7 +118,7 @@ juce::Array<RecordInfo> Digger::searchDiscogs (const DigFilter& f, juce::String&
     if (error.isNotEmpty()) return out;
     if (words.isNotEmpty())
     {
-        if (auto* a = page["results"].getArray(); a == nullptr || a->isEmpty()) { page = getJson (make (1, 0, "track"), auth, error, "Discogs"); if (error.isNotEmpty()) return out; }
+        if (auto* a = page["results"].getArray(); ! link.isLink && (a == nullptr || a->isEmpty())) { page = getJson (make (1, 0, "track"), auth, error, "Discogs"); if (error.isNotEmpty()) return out; }
     }
     else if (const int pages = juce::jlimit (1, 200, (int) page["pagination"]["pages"]); pages > 1)
     {
@@ -97,7 +147,7 @@ juce::Array<RecordInfo> Digger::searchDiscogs (const DigFilter& f, juce::String&
         }
     if (out.isEmpty()) out = rest;                                              // nothing matched the rarity on this page: show what there is
     if (words.isEmpty()) for (int i = out.size(); --i > 0;) out.swap (i, rng.nextInt (i + 1));      // a search stays in Discogs's order, best match first
-    if (words.isNotEmpty())                                                     // just an artist's name: their own records first, best known at the top
+    if (words.isNotEmpty() && ! link.isLink)                                    // just an artist's name: their own records first, best known at the top
     {
         const auto who = yt::wordsOf (words); auto theirs = [&] (const RecordInfo& r) { return yt::wordsOf (r.artist) == who; };
         std::stable_sort (out.begin(), out.end(), [&] (const RecordInfo& a, const RecordInfo& b) { const bool x = theirs (a), y = theirs (b); return x != y ? x : x && a.have > b.have; });
@@ -126,8 +176,16 @@ static int clock (const juce::String& s)       // "3:45" or "1:02:03" in seconds
 bool Digger::discogsDetails (RecordInfo& r, juce::String& error, juce::Array<RecordInfo>* tracks)
 {
     if (discogsToken.trim().isEmpty()) { error = "Discogs needs a free access token. Add yours in Settings."; return false; }
-    auto v = getJson (juce::URL (discogsBase + "/releases/" + r.id), "Authorization: Discogs token=" + discogsToken.trim(), error, "Discogs");
+    const auto auth = "Authorization: Discogs token=" + discogsToken.trim();
+    if (r.id.startsWith ("m")) { const auto m = getJson (juce::URL (discogsBase + "/masters/" + r.id.substring (1)), auth, error, "Discogs"); if (error.isNotEmpty()) return false; r.id = r.release = m["main_release"].toString(); }
+    auto v = getJson (juce::URL (discogsBase + "/releases/" + r.id), auth, error, "Discogs");
     if (error.isNotEmpty()) return false;
+    if (r.title.isEmpty())                                                      // opened from a link, so nothing is known yet
+    {
+        r.title = v["title"].toString(); r.artist = artistNames (v["artists"]); r.country = v["country"].toString(); r.style = text (v["styles"]); r.pageUrl = v["uri"].toString();
+        if ((int) v["year"] > 0) r.year = v["year"].toString();
+        r.have = v["community"]["have"]; r.want = v["community"]["want"];
+    }
     if (auto* a = v["videos"].getArray())
         for (auto& x : *a)
         {

@@ -3,6 +3,7 @@
 // Uses the plugin's real settings folder, so run it with CFFIXED_USER_HOME set to a throwaway folder on a Mac.
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "HqStems.h"
 #include <iostream>
 static int fails = 0;
 static void check (bool ok, const juce::String& w) { std::cout << (ok ? "  ok    " : "  FAIL  ") << w << std::endl; if (! ok) ++fails; }
@@ -27,7 +28,8 @@ int main (int argc, char** argv)
     p.loadFile (dir.getChildFile ("mix.wav")); check (waitFor ([&] { return p.song() && p.song()->hasStems && ! p.busy; }, 60000), "loaded and split"); if (! p.song()) return 1;
     if (mode == "time")      // from dropping a song in, to playing it, to studio stems
     {
-        p.prefs->setValue ("neural", true); const auto t0 = juce::Time::getMillisecondCounter(); auto since = [&] { return juce::String ((juce::Time::getMillisecondCounter() - t0) / 1000.0, 1) + " s"; }; p.loadFile (dir.getChildFile ("mix.wav")); const auto old = p.song();
+        p.prefs->setValue ("neural", true); if (argc > 3) { hq::keepReady (false); pump (15000); }      // a third word: the window has been open for a while
+        const auto t0 = juce::Time::getMillisecondCounter(); auto since = [&] { return juce::String ((juce::Time::getMillisecondCounter() - t0) / 1000.0, 1) + " s"; }; p.loadFile (dir.getChildFile ("mix.wav")); const auto old = p.song();
         auto studioPads = [&] { int n = 0; const auto k = p.kitSnapshot(); for (auto& r : k) n += r && r->key.contains (".wav|2|"); return n; };
         waitFor ([&] { if (p.song() == old) return false; const auto k = p.kitSnapshot(); for (auto& r : k) if (! r) return false; return true; }, 60000); std::cout << "  pads play        " << since() << std::endl;
         waitFor ([&] { return p.song() != old && p.song()->hasStems; }, 60000); std::cout << "  quick stems      " << since() << std::endl; int seen = 0; waitFor ([&] { if (const int n = studioPads(); n > seen) { seen = n; std::cout << "  " << n << " studio pads    " << since() << std::endl; } return seen == kPads; }, 600000);
@@ -40,6 +42,7 @@ int main (int argc, char** argv)
         const auto k = p.kitSnapshot(); bool same = true; for (int i = 0; i < kPads; ++i) same = same && k[(size_t) i]->key == firstKeys[(size_t) i]; check (same, "pads don't change again when the song is finished"); } return ok; };
     if (mode.isNotEmpty() && remake (false)) { const auto st = scores ("studio"); for (int k = 0; k < kStems; ++k) check (st[(size_t) k] > quick[(size_t) k], juce::String (stemName (k)) + " better than quick by " + juce::String (st[(size_t) k] - quick[(size_t) k], 1) + " dB"); }
     if (mode == "best" && remake (true)) scores ("best  ");
+    { const auto s = p.song(); float worst = 0; for (size_t i = 0; i < s->full->d.size(); ++i) worst = juce::jmax (worst, std::abs (s->full->d[i] - s->stems[0]->d[i] - s->stems[1]->d[i] - s->stems[2]->d[i] - s->stems[3]->d[i])); check (worst < 1e-4f, "all four stems together are the song itself, off by " + juce::String (juce::Decibels::gainToDecibels (worst, -200.0f), 0) + " dB"); }
 
     std::cout << "Mixer\n";
     const int want = p.song()->bestStems ? 3 : p.song()->neuralStems ? 2 : 1;

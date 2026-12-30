@@ -65,8 +65,8 @@ public:
     void openResult (const RecordInfo&);
     void findFreeAudio (const RecordInfo&);
     void previousRecord(); void nextInHistory();
-    bool canGoBack() const { return historyPos > 0; }
-    bool canGoForward() const { return historyPos + 1 < history.size(); }
+    bool canGoBack() const { const juce::ScopedLock l (lock); return historyPos > 0; }
+    bool canGoForward() const { const juce::ScopedLock l (lock); return historyPos + 1 < history.size(); }
     void toggleKeep(); bool isKept() const; juce::Array<RecordInfo> keptRecords() const;
     
     // ---- snapshots for the editor
@@ -92,6 +92,8 @@ public:
     double targetBpm() const;                                   // tempo pads are rendered at
     std::array<float, kStems> stemGains() const;                // what is heard: mute always wins, then solo, then level
     static float unsplitGain (const std::array<float, kStems>&);// before the stems are ready, a mix with anything muted stays silent
+    void findOfficial();                                        // swaps a YouTube grab for the label's own upload of it
+    void keepStemsReady();                                      // the window is open: a song is probably coming
     void remakeStems();                                         // after the stem settings change
 
     // ---- playing
@@ -129,7 +131,7 @@ private:
     void splitJob (std::shared_ptr<const Song>, int id, std::shared_ptr<hq::Engine> = {});
     void publish (SongPtr);
     void addHistory (const RecordInfo&);
-    void loadSong (const RecordInfo&);
+    void loadSong (const RecordInfo&, bool officialOnly = false);
     void loadPrefs();
     bool cancelled (int id) const { return id != jobId.load() || quitting; }
     bool digCancelled (int id) const { return id != digId.load() || quitting; }
@@ -151,6 +153,7 @@ private:
     std::vector<RenderedPtr> keepAlive;                          // render thread frees pads, never the audio thread
     std::array<Voice, 24> voices; juce::uint32 ageCounter = 0; std::atomic<bool> panic { false };
     double sr = 44100, freeBeat = 0; juce::int64 clock = 0; bool wasPlaying = false; juce::int64 lastSeq = -1; float tiltLp[2] {}, outGain = 1;
+    std::array<juce::int64, kPads> seqOff {}; juce::MidiBuffer played;      // when each sequenced note ends; what goes out as MIDI
     struct Cap { double beat; int note; float vel; bool on; };
     juce::AbstractFifo capFifo { 1024 }; std::array<Cap, 1024> capBuf; std::array<double, 128> capOn; std::array<float, 128> capVel; double lastCap = -1e9;
     std::atomic<double> renderRate { 44100 };
@@ -158,6 +161,7 @@ private:
     juce::WaitableEvent renderWake;
     std::array<std::atomic<int>, kPads> padMask; std::array<std::atomic<float>, kPads> padGain; juce::ValueTree pendingRecord;
     struct RenderThread : juce::Thread { CrateSevenProcessor& p; explicit RenderThread (CrateSevenProcessor& o) : juce::Thread ("Crate Seven render"), p (o) {} void run() override { p.renderLoop(); } } renderThread { *this };
+    struct Living { Living() { ++count(); } ~Living() { if (--count() == 0) hq::releaseSpare(); } static std::atomic<int>& count() { static std::atomic<int> n { 0 }; return n; } } living;      // before the threads, so it goes after them
     JobThread digThread { "Crate Seven digger" }, loader { "Crate Seven loader" }, splitter { "Crate Seven splitter" };
     JUCE_DECLARE_WEAK_REFERENCEABLE (CrateSevenProcessor)
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CrateSevenProcessor)
