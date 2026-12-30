@@ -22,6 +22,7 @@ std::vector<float> resample (const float* in, int inFrames, double start, double
 
 struct RenderSettings { double sampleRate = 44100, targetBpm = 0; int semitones = 0; bool tape = false; }; // targetBpm 0 = record's own tempo
 juce::String renderKey (const Song&, const PadSpec&, const RenderSettings&);
+double hitNear (const Pcm&, double seconds);
 std::shared_ptr<RenderedPad> renderPad (const Song&, const PadSpec&, const RenderSettings&);
 
 // Sample to notes. Times are in beats from the start of the range.

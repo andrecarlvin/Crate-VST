@@ -1,6 +1,6 @@
 # Crate Seven
 
-A crate-digging sampler plugin (VST3 for Windows and Mac, plus AU for Mac). It finds a record, works out its tempo and key, splits it into four stems, and puts seven chops on playable pads in time with your project.
+A crate-digging sampler plugin (VST3 for Windows and Mac, plus AU for Mac). It finds a record, works out its length, time signature, tempo and key, splits it into four stems, and puts seven chops on playable pads in time with your project.
 
 ## Get the plugin
 
@@ -38,15 +38,17 @@ The build isn't signed by Apple, so a Mac may refuse to open it. If you trust th
 - **Free audio** pulls openly licensed recordings from the Internet Archive straight onto the pads.
 - **Discogs** searches the Discogs catalogue. Type an artist, record or song and press **Search Discogs**, or leave the box empty and press **Next record** for a surprise. Style, country, decade (1920s to now) and rarity narrow it down. Click a record to see its songs, then click a song: the plugin finds it on YouTube, loads it onto the pads and keeps the Discogs details. It looks for the record label's own upload first, and skips covers, live versions and remixes unless that's what is on the record. Songs without a close match say so. The first load of a song takes around 15 to 20 seconds, partly because YouTube makes every download wait a moment; after that its audio is kept, so it loads quickly. It needs a free Discogs token, which you add in Settings, and the YouTube setup below.
 - **YouTube** grabs the audio of a video up to 15 minutes long (as with any song, the first 7 minutes are used). Paste a link to load it straight onto the pads, or type a search and pick a result. It needs a one-time setup: run **YouTube setup** in `Scripts`. Run it again to update if grabs stop working. On a Mac it takes YouTube's best stereo stream and saves it as FLAC, so nothing more is lost. YouTube compresses everything, so a CD or lossless file of the same song is still better. YouTube's terms restrict downloading, so use it for videos you own or have permission to use.
-- **My folder** picks random songs from a folder on your computer.
+- **My folder** uses a folder of music on your computer. Leave the box empty for a random song, or search by tempo, key and words together, such as `120 Am`, `8A`, `90-100 bpm soul`. A key also finds the keys that mix with it (the same or next number on the key wheel), and a tempo also finds songs at half or double speed. Closest matches come first, up to 500. **Match this song** fills the search in from the song that's loaded. The first search of a big folder reads every song's tags, about a minute for 34,000 songs; after that a search takes a couple of seconds. A song needs a tempo or key tag, or to have been loaded here once. Tempo and key search only covers this folder, because the other sources don't list them.
 - You can also drop any WAV, AIFF, FLAC, OGG or MP3 on the window.
 
 **Keep** saves a record to your Kept list.
 
+The top right shows the loaded song's **Time**, **Beats** (4/4 or 3/4), **Tempo** and **Key**, with its key wheel code such as 8A for A minor. Detection is a careful estimate, not a certainty: on 1,000 tagged songs it hadn't seen, the key agreed exactly with the tag about 65% of the time, and about half or more of the misses were closely related keys. Trust your ears when it matters.
+
 ## Play
 
 - Pads 1 to 7 are the white keys C D E F G A B, in every octave. On a computer keyboard, use A S D F G H J.
-- Pads 1 to 5 are loops, pad 6 is a drum break, and pad 7 is a wild card.
+- Pads 1 to 5 are loops, pad 6 is a drum break, and pad 7 is a wild card. Chops start on the bar, snap to the actual hit, and favour passages that repeat cleanly.
 - **Keys mode** plays the selected pad up and down the whole keyboard. Middle C is its own pitch.
 - **Loop**, **Gate** and **Choke** set whether pads repeat, stop on release, and cut each other off.
 - **Launch** makes pads wait for the next 1/16, beat or bar.

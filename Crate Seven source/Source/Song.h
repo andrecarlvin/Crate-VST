@@ -12,11 +12,26 @@ constexpr int    kStems  = 4;
 constexpr double kSongSR = 44100.0;
 enum Stem { Vocals = 0, Drums, Bass, Music };
 inline const char* stemName (int s) { static const char* n[] { "Vocals", "Drums", "Bass", "Music" }; return n[s]; }
+// Keys are 0-11 for C major to B major, then 12-23 for C minor to B minor. -1 = not known.
+inline juce::String keyName (int key)
+{
+    static const char* n[] { "C","Db","D","Eb","E","F","F#","G","Ab","A","Bb","B", "Cm","C#m","Dm","Ebm","Em","Fm","F#m","Gm","G#m","Am","Bbm","Bm" };
+    return key >= 0 && key < 24 ? n[key] : "";
+}
+inline int wheelHour (int key) { return 7 * ((key < 12 ? key + 9 : key - 12) + 4) % 12 + 1; }                  // place on the DJ key wheel, 1-12
+inline juce::String wheelName (int key) { return key < 0 ? juce::String() : juce::String (wheelHour (key)) + (key < 12 ? "B" : "A"); }
+inline int keyDistance (int a, int b)          // 0 same key, 1 mixes well (relative key, or a fifth away), 2 clashes
+{
+    if (a < 0 || b < 0) return 2; if (a == b) return 0;
+    const int d = (wheelHour (a) - wheelHour (b) + 12) % 12; return (a < 12) == (b < 12) ? (d == 1 || d == 11 ? 1 : 2) : (d == 0 ? 1 : 2);
+}
+int parseKey (const juce::String&);            // "Am", "F# minor", "Bb", "8A". -1 if it isn't a key
 inline const char* noteName (int k) { static const char* n[] { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }; return n[((k % 12) + 12) % 12]; }
 
 struct Pcm
 {
     std::vector<int16_t> d;                  // interleaved stereo
+    double fileSeconds = 0;                  // the whole file, which can be longer than what is kept here
     int frames() const { return (int) (d.size() / 2); }
     float get (int ch, int i) const { return (i < 0 || i >= frames()) ? 0.0f : d[(size_t) i * 2 + (size_t) ch] * (1.0f / 32767.0f); }
     static int16_t enc (float v) { return (int16_t) juce::roundToInt (juce::jlimit (-1.0f, 1.0f, v) * 32767.0f); }
@@ -30,6 +45,7 @@ struct RecordInfo
     juce::String title, artist, year, country, style, licence, pageUrl, audioUrl, videoUrl, source, id;
     juce::String release;                         // Discogs release number, if the song was picked from one
     int have = 0, want = 0, seconds = 0;
+    double bpm = 0; int key = -1;                 // 0 and -1 = not known
     bool missing = false;                         // looked for on YouTube, and not there
     juce::Array<VideoRef> videos;                 // places to get it from, best first. Not saved.
     juce::File file;
@@ -41,7 +57,7 @@ struct RecordInfo
         t.setProperty ("title", title, nullptr).setProperty ("artist", artist, nullptr).setProperty ("year", year, nullptr)
          .setProperty ("country", country, nullptr).setProperty ("style", style, nullptr).setProperty ("licence", licence, nullptr)
          .setProperty ("page", pageUrl, nullptr).setProperty ("audio", audioUrl, nullptr).setProperty ("video", videoUrl, nullptr)
-         .setProperty ("source", source, nullptr).setProperty ("id", id, nullptr).setProperty ("release", release, nullptr).setProperty ("file", file.getFullPathName(), nullptr);
+         .setProperty ("source", source, nullptr).setProperty ("id", id, nullptr).setProperty ("release", release, nullptr).setProperty ("bpm", bpm, nullptr).setProperty ("key", key, nullptr).setProperty ("file", file.getFullPathName(), nullptr);
         return t;
     }
     static RecordInfo fromTree (const juce::ValueTree& t)
@@ -49,7 +65,7 @@ struct RecordInfo
         RecordInfo r;
         r.title = t["title"]; r.artist = t["artist"]; r.year = t["year"]; r.country = t["country"]; r.style = t["style"];
         r.licence = t["licence"]; r.pageUrl = t["page"]; r.audioUrl = t["audio"]; r.videoUrl = t["video"];
-        r.source = t["source"]; r.id = t["id"]; r.release = t["release"];
+        r.source = t["source"]; r.id = t["id"]; r.release = t["release"]; r.bpm = t["bpm"]; r.key = juce::jlimit (-1, 23, (int) t.getProperty ("key", -1));
         auto f = t["file"].toString();
         if (juce::File::isAbsolutePath (f)) r.file = juce::File (f);
         return r;
@@ -62,8 +78,10 @@ struct Analysis
 {
     std::vector<double> beats;               // seconds
     double bpm = 120.0;
-    int    downbeat = 0;                     // index (0-3) of the first bar line
+    int    downbeat = 0;                     // index of the first bar line
+    int    beatsPerBar = 4;                  // 3 or 4
     int    key = 0; bool minor = false;
+    int    keyIndex() const { return key + (minor ? 12 : 0); }
     std::vector<BeatFeature> features;       // one per beat
 
     double timeOfBeat (double b) const

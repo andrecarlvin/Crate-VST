@@ -60,6 +60,7 @@ public:
     void loadRecord (const RecordInfo&, bool addToHistory = true);
     void loadFile (const juce::File&);
     void dig (DigSource, const DigFilter&);
+    juce::File songIndex() const;                 // tempo and key of every song seen so far
     void grabYouTube (const juce::String& linkOrWords);         // a link loads at once, words fill the results list
     void openResult (const RecordInfo&);
     void findFreeAudio (const RecordInfo&);
@@ -125,7 +126,7 @@ private:
     void renderLoop();
     void setStatus (const juce::String&, bool error = false);
     void loadJob (RecordInfo, int id, std::shared_ptr<Pads> restore, double tempoScale);
-    void splitJob (std::shared_ptr<const Song>, int id);
+    void splitJob (std::shared_ptr<const Song>, int id, std::shared_ptr<hq::Engine> = {});
     void publish (SongPtr);
     void addHistory (const RecordInfo&);
     void loadSong (const RecordInfo&);

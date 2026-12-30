@@ -1,6 +1,6 @@
 # Crate-VST
 
-**Crate Seven 1.4.0** is a crate-digging sampler plugin. It finds or loads a song, splits it into vocals, drums, bass and music, and puts seven chops on playable pads in time with your project.
+**Crate Seven 1.5.0** is a crate-digging sampler plugin. It finds or loads a song, splits it into vocals, drums, bass and music, and puts seven chops on playable pads in time with your project.
 
 ## Install on a Mac
 
@@ -11,11 +11,11 @@
 
 How to use it, the optional studio stems and YouTube setup, and how to build it: [Crate Seven source/README.md](Crate%20Seven%20source/README.md).
 
-## New in 1.4.0
+## New in 1.5.0
 
-- Studio stems reach the pads first, then the rest of the song is finished in the background.
-- The quick splitter uses several processor cores.
-- Year search goes by decade, from the 1920s to now.
-- Fixed a rare clash between the screen and the stem job reading settings at the same time.
+- Shows each song's time, beats (4/4 or 3/4), tempo and key, with its key wheel code (8A, 8B and so on). Key and tempo detection are rebuilt and much more accurate.
+- **My folder** can be searched by tempo, key and words, and finds keys that mix. **Match this song** does it from the song that's loaded.
+- Chops start on the bar, snap to the actual hit and favour passages that repeat cleanly.
+- Studio stems reach the first pads several times sooner.
 
-Since the first upload: YouTube grab and slice, studio stem mixer with mute, solo and level, and Discogs search.
+Since the first upload: YouTube grab and slice, studio stem mixer with mute, solo and level, Discogs search by decade, and studio stems that reach the pads first.

@@ -25,6 +25,14 @@ int main (int argc, char** argv)
     auto set = [&] (const juce::String& id, float v) { auto* q = p.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
     auto scores = [&] (const char* what) { const auto s = p.song(); std::array<double, kStems> d {}; std::cout << "  " << what << ":"; for (int k = 0; k < kStems; ++k) { d[(size_t) k] = score (*s->stems[(size_t) k], dir.getChildFile (names[k])); std::cout << "  " << stemName (k) << " " << juce::String (d[(size_t) k], 1) << " dB"; } std::cout << std::endl; return d; };
     p.loadFile (dir.getChildFile ("mix.wav")); check (waitFor ([&] { return p.song() && p.song()->hasStems && ! p.busy; }, 60000), "loaded and split"); if (! p.song()) return 1;
+    if (mode == "time")      // from dropping a song in, to playing it, to studio stems
+    {
+        p.prefs->setValue ("neural", true); const auto t0 = juce::Time::getMillisecondCounter(); auto since = [&] { return juce::String ((juce::Time::getMillisecondCounter() - t0) / 1000.0, 1) + " s"; }; p.loadFile (dir.getChildFile ("mix.wav")); const auto old = p.song();
+        auto studioPads = [&] { int n = 0; const auto k = p.kitSnapshot(); for (auto& r : k) n += r && r->key.contains (".wav|2|"); return n; };
+        waitFor ([&] { if (p.song() == old) return false; const auto k = p.kitSnapshot(); for (auto& r : k) if (! r) return false; return true; }, 60000); std::cout << "  pads play        " << since() << std::endl;
+        waitFor ([&] { return p.song() != old && p.song()->hasStems; }, 60000); std::cout << "  quick stems      " << since() << std::endl; int seen = 0; waitFor ([&] { if (const int n = studioPads(); n > seen) { seen = n; std::cout << "  " << n << " studio pads    " << since() << std::endl; } return seen == kPads; }, 600000);
+        waitFor ([&] { return p.song()->neuralStems && ! p.neuralBusy; }, 600000); std::cout << "  whole song       " << since() << std::endl; return 0;
+    }
     std::unique_ptr<CrateSevenEditor> ed (static_cast<CrateSevenEditor*> (p.createEditor()));
     std::cout << "Accuracy (higher is better)\n"; const auto quick = scores ("quick ");
     std::array<juce::String, kPads> firstKeys;

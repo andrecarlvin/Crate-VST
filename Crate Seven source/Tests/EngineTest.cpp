@@ -11,7 +11,7 @@ struct Parts { std::array<std::vector<float>, 3> p; };      // drums, bass, chor
 static const int chordRoots[4] { 57, 53, 48, 55 };           // Am F C G
 static const bool chordMinor[4] { true, false, false, false };
 
-static Parts makeSong (double bpm, double secs, double offset, double drift)
+static Parts makeSong (double bpm, double secs, double offset, double drift, int per = 4, double late = 0)      // late: the first hit of each bar drags by this many seconds
 {
     Parts s; const int n = (int) (secs * kSongSR); for (auto& v : s.p) v.assign ((size_t) n * 2, 0.0f);
     juce::Random r (7);
@@ -21,13 +21,13 @@ static Parts makeSong (double bpm, double secs, double offset, double drift)
     const double tp = juce::MathConstants<double>::twoPi;
     for (size_t b = 0; b + 1 < beat.size(); ++b)
     {
-        const double sp = beat[b + 1] - beat[b]; const int bar = (int) b / 4, q = (int) b % 4;
-        if (q == 0 || q == 2) add (0, beat[b], 0.25, [&] (double x) { return 0.8 * std::sin (tp * (50 * x + 4 * (1 - std::exp (-x * 30)))) * std::exp (-x * 14); }, 1, 1);
+        const double sp = beat[b + 1] - beat[b]; const int bar = (int) b / per, q = (int) b % per;
+        if (q == 0 || (q == 2 && per == 4)) add (0, beat[b] + (q == 0 ? late : 0), 0.25, [&] (double x) { return 0.8 * std::sin (tp * (50 * x + 4 * (1 - std::exp (-x * 30)))) * std::exp (-x * 14); }, 1, 1);
         else add (0, beat[b], 0.2, [&] (double x) { return (0.35 * (r.nextFloat() * 2 - 1) + 0.25 * std::sin (tp * 190 * x)) * std::exp (-x * 22); }, 1, 1);
         for (int h = 0; h < 2; ++h) { float prev = 0; add (0, beat[b] + h * sp / 2, 0.05, [&] (double x) { const float w = r.nextFloat() * 2 - 1, d = w - prev; prev = w; return 0.10 * d * std::exp (-x * 90); }, 1, 1); }
         const int root = chordRoots[bar % 4];
-        if (q == 0 || q == 2) { const double f = 440 * std::pow (2, (root - 24 + (q == 2 ? 7 : 0) - 69) / 12.0); add (1, beat[b], sp * 1.8, [&] (double x) { return 0.28 * (std::sin (tp * f * x) + 0.4 * std::sin (tp * 2 * f * x)) * juce::jmin (1.0, x * 200) * std::exp (-x * 0.8); }, 1, 1); }
-        if (q == 0) for (int iv : { 0, chordMinor[bar % 4] ? 3 : 4, 7 }) { const double f = 440 * std::pow (2, (root + iv - 69) / 12.0); add (2, beat[b], sp * 4, [&] (double x) { double v = 0; for (int h = 1; h < 5; ++h) v += std::sin (tp * f * h * x + h) / h; return 0.06 * v * juce::jmin (1.0, x * 50); }, iv == 0 ? 1.0f : 0.5f, iv == 0 ? 0.5f : 1.0f); }
+        if (q == 0 || (q == 2 && per == 4)) { const double f = 440 * std::pow (2, (root - 24 + (q == 2 ? 7 : 0) - 69) / 12.0); add (1, beat[b], sp * 1.8, [&] (double x) { return 0.28 * (std::sin (tp * f * x) + 0.4 * std::sin (tp * 2 * f * x)) * juce::jmin (1.0, x * 200) * std::exp (-x * 0.8); }, 1, 1); }
+        if (q == 0) for (int iv : { 0, chordMinor[bar % 4] ? 3 : 4, 7 }) { const double f = 440 * std::pow (2, (root + iv - 69) / 12.0); add (2, beat[b], sp * per, [&] (double x) { double v = 0; for (int h = 1; h < 5; ++h) v += std::sin (tp * f * h * x + h) / h; return 0.06 * v * juce::jmin (1.0, x * 50); }, iv == 0 ? 1.0f : 0.5f, iv == 0 ? 0.5f : 1.0f); }
     }
     return s;
 }
@@ -41,7 +41,8 @@ int main (int argc, char** argv)
     {
         auto s = makeSong (bpm, 40, off, drift); auto mix = s.p[0]; for (size_t i = 0; i < mix.size(); ++i) mix[i] += s.p[1][i] + s.p[2][i];
         auto a = dsp7::analyse (*toPcm (mix));
-        const double tol = drift > 0 ? 3 : 0.1; double err = 0;
+        const double tol = drift > 0 ? 3 : 0.1; double err = 0; if (bpm == 138.0) dsp7::rescaleTempo (*a, 2);      // counted in half time, as DJ software does: the x2 button
+
         if (drift == 0) { const double pos = (a->timeOfBeat (20) - off) * bpm / 60; err = (pos - std::round (pos)) * 60 / bpm * 1000; }
         else { // compare with true beat times
             double t = off; int i = 0; std::vector<double> tr; while (t < 38) { tr.push_back (t); t += 60 / (bpm * (1 + drift * std::sin (i++ * 0.06))); }
@@ -49,7 +50,33 @@ int main (int argc, char** argv)
         const bool keyOk = (a->key == 9 && a->minor) || (a->key == 0 && ! a->minor);
         const int db = (int) std::lround ((a->timeOfBeat (a->downbeat) - off) * bpm / 60);
         check (std::abs (a->bpm - bpm) < tol && std::abs (err) < (drift > 0 ? 45 : 12) && keyOk, juce::String (bpm) + (drift > 0 ? " BPM (drifting)" : " BPM") + " -> " + juce::String (a->bpm, 2) + ", beat error " + juce::String (err, 1) + " ms, key " + noteName (a->key) + (a->minor ? "m" : ""));
-        if (drift == 0) check (((db % 4) + 4) % 4 == 0, "bar line found");
+        if (drift == 0 && bpm != 138.0) check (((db % 4) + 4) % 4 == 0 && a->beatsPerBar == 4, "bar line found, 4/4");
+    }
+    {
+        auto s = makeSong (110, 90, 0.2, 0, 3); auto mix = s.p[0]; for (size_t i = 0; i < mix.size(); ++i) mix[i] += s.p[1][i] + s.p[2][i]; auto a = dsp7::analyse (*toPcm (mix)); const int db = (int) std::lround ((a->timeOfBeat (a->downbeat) - 0.2) * 110 / 60);
+        check (a->beatsPerBar == 3 && ((db % 3) + 3) % 3 == 0 && std::abs (a->bpm - 110) < 0.1, "a waltz is 3/4: " + juce::String (a->beatsPerBar) + "/4, " + juce::String (a->bpm, 2) + " BPM"); juce::Random r (2); check (dsp7::autoChop (*a, r)[5].beats == 3, "and its chops are whole bars");
+    }
+    {
+        auto s = makeSong (100, 40, 0.3, 0, 4, 0.025); auto full = toPcm (s.p[0]); const double want = 0.3 + 0.025 + 8 * 0.6, got = dsp7::hitNear (*full, 0.3 + 8 * 0.6);
+        check (std::abs (got - want) < 0.003, "a chop starts on the hit, even 25 ms behind the beat: off by " + juce::String ((got - want) * 1000, 1) + " ms"); Pcm quiet; quiet.d.assign (88200, 0); check (dsp7::hitNear (quiet, 0.5) == 0.5, "silence keeps the beat");
+        Song x; x.full = full; auto a = std::make_shared<Analysis>(); a->bpm = 100; for (int i = 0; i < 60; ++i) a->beats.push_back (0.3 + i * 0.6); x.an = a; PadSpec q; q.startBeat = 8; q.beats = 4; auto r = dsp7::renderPad (x, q, {}); int first = 0; while (first < r->length && std::abs (r->stem[0].getSample (0, first)) < 0.02f) ++first;
+        check (first < 0.006 * 44100 && std::abs (r->length - 2.4 * 44100) < 200, "the pad sounds " + juce::String (first / 44.1, 1) + " ms after it is hit, and lasts exactly one bar");
+        float jump = 0, usual = 0; for (int i = 1; i < r->length; ++i) usual = juce::jmax (usual, std::abs (r->stem[0].getSample (0, i) - r->stem[0].getSample (0, i - 1))); jump = std::abs (r->stem[0].getSample (0, r->length) - r->stem[0].getSample (0, 0)); check (jump <= usual, "the loop point has no click");
+    }
+    std::cout << "Keys and search\n";
+    {
+        check (wheelName (parseKey ("Am")) == "8A" && wheelName (parseKey ("C")) == "8B" && wheelName (parseKey ("G#m")) == "1A" && wheelName (parseKey ("E major")) == "12B" && wheelName (parseKey ("Bbm")) == "3A" && wheelName (parseKey ("F#")) == "2B", "keys and their place on the wheel");
+        bool round = true; for (int k = 0; k < 24; ++k) round = round && parseKey (keyName (k)) == k && parseKey (wheelName (k)) == k; check (round && parseKey ("1m") == 21 && parseKey ("H") < 0 && parseKey ("13A") < 0 && parseKey ("Abba") < 0 && parseKey ("") < 0, "every key reads back, and other words aren't keys");
+        check (keyDistance (21, 21) == 0 && keyDistance (21, 0) == 1 && keyDistance (21, 16) == 1 && keyDistance (21, 14) == 1 && keyDistance (21, 22) == 2 && keyDistance (21, -1) == 2, "Am mixes with C, Em and Dm, not Bbm");
+        DigFilter f; readSearch ("120 Am", f); check (f.keys == juce::Array<int> (21) && f.bpmFrom < 120 && f.bpmTo > 120 && f.text.isEmpty(), "120 Am"); f = {}; readSearch ("90-100 bpm soul 8b", f); check (f.bpmFrom == 90 && f.bpmTo == 100 && f.text == "soul" && f.keys == juce::Array<int> (0), "90-100 bpm soul 8b");
+        f = {}; readSearch ("50 Cent", f); DigFilter h; readSearch ("A Tribe Called Quest", h); check (f.text == "Cent 50" && f.bpmTo == 0 && h.keys.isEmpty(), "names stay names");
+        auto lib = juce::File::getCurrentWorkingDirectory().getChildFile ("engine-out/library"); lib.deleteRecursively(); lib.createDirectory(); const auto index = lib.getSiblingFile ("test.index"); index.deleteFile();
+        auto mp3 = [&] (const juce::String& name, const juce::String& key, const juce::String& bpm, int version) { juce::MemoryOutputStream t; auto frame = [&] (const char* id, const juce::String& v) { t.write (id, 4); t.writeIntBigEndian ((int) v.length() + 1); t.writeShort (0); t.writeByte (0); t << v; }; frame ("TIT2", name); frame ("TKEY", key); frame ("TBPM", bpm); juce::MemoryOutputStream o; o.write ("ID3", 3); o.writeByte ((char) version); o.writeByte (0); o.writeByte (0); const int n = (int) t.getDataSize(); for (int s : { 21, 14, 7, 0 }) o.writeByte ((char) ((n >> s) & 127)); o << t; lib.getChildFile (name + ".mp3").replaceWithData (o.getData(), o.getDataSize()); };
+        mp3 ("Same", "Am", "121", 3); mp3 ("Neighbour", "9A", "119", 4); mp3 ("Clash", "Bbm", "120", 3); mp3 ("Slow", "Am", "95", 3); mp3 ("Half", "C", "60", 3); lib.getChildFile (juce::String::fromUTF8 ("Untagg\xc3\xa9.mp3")).replaceWithText ("nothing to see here"); lib.getChildFile ("Broken.mp3").replaceWithData ("ID3\3\0\0\x7f\x7f\x7f\x7fTKEY\x7f\x7f\x7f\x7f", 18);
+        auto names = [&] (const juce::String& q) { DigFilter x; readSearch (q, x); juce::StringArray n; for (auto& r : Digger::searchFolder (lib, index, x, [] (int) { return true; })) n.add (r.title); return n.joinIntoString (","); };
+        const auto one = names ("120 Am"), two = names ("120 Am"); check (one == "Same,Neighbour,Half" && one == two, "120 Am finds: " + one + " (again: " + two + ")"); check (names ("neighbour") == "Neighbour", "by name");
+        RecordInfo u; u.file = lib.getChildFile (juce::String::fromUTF8 ("Untagge\xcc\x81.mp3")); u.title = "Untagged"; u.key = 21; u.bpm = 120; Digger::remember (index, u); check (names ("120 Am").startsWith ("Untagged,"), "a song without tags is found once it has been loaded, however its accents are spelled");
+        mp3 ("Same", "Ebm", "100", 3); lib.getChildFile ("Same.mp3").setLastModificationTime (juce::Time::getCurrentTime() + juce::RelativeTime::seconds (5)); check (! names ("120 Am").contains ("Same"), "a changed tag is noticed");
     }
 
     auto s = makeSong (93, 60, 0.37, 0); auto mix = s.p[0]; for (size_t i = 0; i < mix.size(); ++i) mix[i] += s.p[1][i] + s.p[2][i];

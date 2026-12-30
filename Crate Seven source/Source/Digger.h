@@ -7,8 +7,13 @@ struct DigFilter
     juce::String style, country, text;
     int yearFrom = 0, yearTo = 0;                 // 0 = any
     int rarity = 0;                               // 0 any, 1 hits, 2 obscure
+    double bpmFrom = 0, bpmTo = 0;                // 0 = any. My folder only.
+    juce::Array<int> keys;                        // empty = any. My folder only.
     bool sampleSafe = true;                       // archive only: skip licences that forbid remixing or commercial use
 };
+
+// Reads what someone typed into the My folder box: "120 Am", "8A", "90-100 bpm soul". Whatever isn't a tempo or key stays in f.text.
+void readSearch (const juce::String& typed, DigFilter&);
 
 // All calls block; run them off the message thread.
 class Digger
@@ -24,6 +29,12 @@ public:
     bool archiveDetails (RecordInfo&, juce::String& error, juce::Random&);        // picks a track and its audio link
     bool download (RecordInfo&, const juce::File& folder, juce::String& error, const std::function<bool (float)>&);
     static juce::Array<RecordInfo> scanFolder (const juce::File&, juce::Random&);
+
+    // Songs in a folder that match, best first. Tempo and key come from each file's tags, or from the plugin once it has loaded the song.
+    // What it reads is remembered in `index`, so only the first search of a big folder is slow. keepGoing gets how many files were looked at.
+    static juce::Array<RecordInfo> searchFolder (const juce::File& folder, const juce::File& index, const DigFilter&, const std::function<bool (int)>& keepGoing);
+    static void remember (const juce::File& index, const RecordInfo&);
+    static bool readTags (const juce::File&, RecordInfo&);                        // ID3 (MP3, AIFF) and FLAC
 
     static juce::String licenceName (const juce::String& url);
     static bool isSampleSafe (const juce::String& url);

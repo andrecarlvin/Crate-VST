@@ -10,19 +10,33 @@ namespace hq
 static const char* files[kStems] { "vocals", "drums", "bass", "other" };
 
 // Runs the same models as the demucs command, but takes the parts the pads play first, overlaps sections by a tenth
-// instead of a quarter, and passes plain samples instead of WAV files. Give it: model, input, output folder, frames to do first.
+// instead of a quarter, and passes plain samples instead of WAV files. It gets ready, then waits
+// for a file called "go" with the frames to do first.
 static const char* splitter = R"PY(
-import sys
+import os, sys, time
+sys.dont_write_bytecode = False  # -I turns this on, and compiling PyTorch again for every song costs seconds
 import numpy as np, torch as th
 from demucs.pretrained import get_model
-name, src, out, spans = sys.argv[1:5]
+name, out = sys.argv[1:3]
+parent, patience = os.getppid(), time.time() + 900
 th.set_grad_enabled(False)
 th.set_flush_denormal(True)  # near-silent passages otherwise slow the processor down
-spans = [tuple(map(int, s.split("-"))) for s in spans.split(",") if s]
+plain = th.nn.functional.conv_transpose1d
+
+def direct(*a, **k):  # the usual route spends five seconds preparing itself for the last layer
+    with th.backends.mkldnn.flags(enabled=False):
+        return plain(*a, **k)
+
+th.nn.functional.conv_transpose1d = direct
 bag = get_model(name)
 device = "mps" if th.backends.mps.is_available() else "cpu"
 models = [m.to(device).eval() for m in bag.models]
-mix = th.from_numpy(np.fromfile(src, "<i2").reshape(-1, 2).T.astype("float32") / 32767)
+while not os.path.exists(out + "/go"):
+    if os.getppid() != parent or time.time() > patience:
+        sys.exit(1)
+    time.sleep(0.02)
+spans = [tuple(map(int, s.split("-"))) for s in open(out + "/go").read().split(",") if s]
+mix = th.from_numpy(np.fromfile(out + "/in.raw", "<i2").reshape(-1, 2).T.astype("float32") / 32767)
 length = mix.shape[-1]
 mean, std = mix.mean(), mix.mean(0).std() + 1e-8
 mix = (mix - mean) / std
@@ -44,7 +58,14 @@ for s in first + [length]:
         n = max(0, -((lo - hi) // (seg - lap)))
         rest += [lo + (hi - lo) * k // n for k in range(n + 1)] if n else [max(0, min((lo + hi) // 2, length - seg))]
     end = s + seg
-order = first + rest
+# The parts that need the fewest sections go first, so most pads are ready early.
+need = [{s for s in first if s < b and s + seg > a} for a, b in spans]
+left, queue = [set(x) for x in need], []
+while any(left):
+    quick = min((x for x in left if x), key=len)
+    queue += sorted(quick)
+    left = [x - set(queue) for x in left]
+order = queue + rest
 fade = th.minimum(th.arange(1, seg + 1), th.arange(seg, 0, -1)).float()
 # Later sections fade out before the finished parts, so those never change again.
 open_ = th.ones(length)
@@ -62,10 +83,11 @@ def save(prefix, parts):
                 x = (total[i, :, a:b] / weight[a:b] * std + mean).clamp(-1, 1) * 32767
                 f.write(x.round().short().T.contiguous().numpy().astype("<i2").tobytes())
 
+sent, done = set(), set()
 for n, s in enumerate(order, 1):
     piece = mix[:, s:s + seg]
     size = piece.shape[-1]
-    w = fade[:size] if n <= len(first) else fade[:size] * open_[s:s + size]
+    w = fade[:size] if n <= len(queue) else fade[:size] * open_[s:s + size]
     piece = th.nn.functional.pad(piece, (0, seg - size))[None].to(device)
     for m, model in enumerate(models):
         y = model(piece)[0, ..., :size].cpu()
@@ -75,19 +97,20 @@ for n, s in enumerate(order, 1):
                 total[i, :, s:s + size] += y[i] * w * share
         print("PROGRESS", (n - 1 + (m + 1) / len(models)) / len(order), flush=True)
     weight[s:s + size] += w
-    if n == len(first) and n < len(order):
-        save("first-", spans)
-        print("FIRST", flush=True)
+    done.add(s)
+    for i, x in enumerate(need):
+        if i not in sent and x <= done:
+            save(f"first{i}-", [spans[i]])
+            print("FIRST", i, flush=True)
+            sent.add(i)
 save("", [(0, length)])
 )PY";
 
 juce::File homeFolder() { return juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile (".crate-seven"); }
 static juce::File cache (const juce::String& key, bool best) { return homeFolder().getChildFile ("stems").getChildFile (key + (best ? "-best" : "")); }
 
-int runProcess (const juce::StringArray& args, const std::function<void (const juce::String&)>& onLine, const std::function<bool()>& stop)
+static int follow (juce::ChildProcess& p, const std::function<void (const juce::String&)>& onLine, const std::function<bool()>& stop)
 {
-    juce::ChildProcess p;
-    if (! p.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr)) return -1;
     juce::CriticalSection lock; juce::StringArray lines; std::atomic<bool> ended { false };
     // Reading blocks, so it has its own thread: a full pipe never stalls the program, and Cancel stays quick.
     std::thread reader ([&]
@@ -104,6 +127,11 @@ int runProcess (const juce::StringArray& args, const std::function<void (const j
     if (stopped) return -2;
     p.waitForProcessToFinish (5000);
     return (int) p.getExitCode();
+}
+
+int runProcess (const juce::StringArray& args, const std::function<void (const juce::String&)>& onLine, const std::function<bool()>& stop)
+{
+    juce::ChildProcess p; return p.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr) ? follow (p, onLine, stop) : -1;
 }
 
 juce::File findDemucs()
@@ -145,27 +173,45 @@ bool loadCached (const juce::String& key, bool best, int frames, std::array<PcmP
     out = s; return true;
 }
 
-bool separate (const juce::File& demucs, const Pcm& pcm, bool best, std::array<PcmPtr, kStems>& out, juce::String& error, const std::function<bool (float)>& progress,
-               const Spans& first, const std::function<void (const std::array<PcmPtr, kStems>&)>& onFirst)
+static juce::StringArray lowPriority()
 {
-    const auto work = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("crate-seven-" + juce::Uuid().toString());
-    struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { work };
-    work.createDirectory();
-    const int n = pcm.frames(); const juce::String model (best ? "htdemucs_ft" : "htdemucs"); juce::String lastLine;
-    juce::StringArray lowPriority;
    #if JUCE_MAC || JUCE_LINUX
-    lowPriority.addArray ({ "/usr/bin/nice", "-n", "15" });                            // the DAW's audio comes first
+    return { "/usr/bin/nice", "-n", "15" };                                            // the DAW's audio comes first
+   #else
+    return {};
    #endif
+}
 
+struct Engine
+{
+    juce::File work = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("crate-seven-" + juce::Uuid().toString()); juce::ChildProcess process; bool best = false;
+    Engine() { work.createDirectory(); }
+    ~Engine() { if (process.isRunning()) { process.kill(); process.waitForProcessToFinish (2000); } work.deleteRecursively(); }
+};
+
+std::shared_ptr<Engine> warmUp (const juce::File& demucs, bool best)
+{
+    if (demucs == juce::File()) return {};
    #if JUCE_WINDOWS
     const auto python = demucs.getSiblingFile ("python.exe");
    #else
     const auto python = demucs.getSiblingFile ("python3");
    #endif
-    if (python.existsAsFile())
+    if (! python.existsAsFile()) return {};
+    auto e = std::make_shared<Engine>(); e->best = best; const auto script = e->work.getChildFile ("split.py"); if (! script.replaceWithText (splitter)) return {};
+    auto args = lowPriority(); args.addArray ({ python.getFullPathName(), "-I", script.getFullPathName(), best ? "htdemucs_ft" : "htdemucs", e->work.getFullPathName() });
+    return e->process.start (args, juce::ChildProcess::wantStdOut | juce::ChildProcess::wantStdErr) ? e : nullptr;
+}
+
+bool separate (const juce::File& demucs, std::shared_ptr<Engine> engine, const Pcm& pcm, bool best, std::array<PcmPtr, kStems>& out, juce::String& error, const std::function<bool (float)>& progress,
+               const Spans& first, const std::function<void (int, const std::array<PcmPtr, kStems>&)>& onFirst)
+{
+    const int n = pcm.frames(); const juce::String model (best ? "htdemucs_ft" : "htdemucs"); juce::String lastLine;
+    if (engine == nullptr || engine->best != best) engine = warmUp (demucs, best);
+    if (engine != nullptr)
     {
-        const auto script = work.getChildFile ("split.py"), raw = work.getChildFile ("in.raw");
-        if (! script.replaceWithText (splitter) || ! raw.replaceWithData (pcm.d.data(), pcm.d.size() * 2)) { error = "Can't write temporary files."; return false; }
+        const auto& work = engine->work; juce::StringArray spans; for (auto& [a, b] : first) spans.add (juce::String (a) + "-" + juce::String (b));
+        if (! work.getChildFile ("in.raw").replaceWithData (pcm.d.data(), pcm.d.size() * 2) || ! work.getChildFile ("go.part").replaceWithText (spans.joinIntoString (",")) || ! work.getChildFile ("go.part").moveFileTo (work.getChildFile ("go"))) { error = "Can't write temporary files."; return false; }
         auto read = [&] (const juce::String& prefix, int frames, std::array<PcmPtr, kStems>& to)
         {
             for (int i = 0; i < kStems; ++i)
@@ -175,16 +221,19 @@ bool separate (const juce::File& demucs, const Pcm& pcm, bool best, std::array<P
             }
             return true;
         };
-        juce::StringArray spans; int firstFrames = 0; for (auto& [a, b] : first) { spans.add (juce::String (a) + "-" + juce::String (b)); firstFrames += b - a; }
-        auto args = lowPriority; args.addArray ({ python.getFullPathName(), "-I", script.getFullPathName(), model, raw.getFullPathName(), work.getFullPathName(), spans.joinIntoString (",") }); float done = 0;
-        const int code = runProcess (args, [&] (const juce::String& l)
+        float done = 0;
+        const int code = follow (engine->process, [&] (const juce::String& l)
         {
             if (l.startsWith ("PROGRESS")) done = juce::jlimit (0.0f, 1.0f, l.substring (9).getFloatValue());
-            else if (l == "FIRST") { std::array<PcmPtr, kStems> s; if (onFirst && read ("first-", firstFrames, s)) onFirst (s); }
+            else if (l.startsWith ("FIRST")) { const int i = l.substring (6).getIntValue(); std::array<PcmPtr, kStems> s; if (onFirst && i < (int) first.size() && read ("first" + juce::String (i) + "-", first[(size_t) i].second - first[(size_t) i].first, s)) onFirst (i, s); }
         }, [&] { return ! progress (done); });
         if (code == -2) return false;
         std::array<PcmPtr, kStems> s; if (code == 0 && read ({}, n, s)) { out = s; return true; }
     }
+
+    const auto work = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("crate-seven-" + juce::Uuid().toString());
+    struct Cleanup { juce::File f; ~Cleanup() { f.deleteRecursively(); } } cleanup { work };
+    work.createDirectory();
 
     // Demucs was installed some other way: use its own command.
     const auto in = work.getChildFile ("in.wav");
@@ -195,7 +244,7 @@ bool separate (const juce::File& demucs, const Pcm& pcm, bool best, std::array<P
     const int passes = best ? kStems : 1;
     auto run = [&] (const juce::StringArray& extra)
     {
-        auto a = lowPriority;
+        auto a = lowPriority();
         // Clamping keeps every stem at its true level; the default would turn a loud stem down on its own.
         a.addArray ({ demucs.getFullPathName(), "-n", model, "--clip-mode", "clamp", "-o", work.getFullPathName() }); a.addArray (extra); a.add (in.getFullPathName());
         int pass = 0; float last = 0, done = 0;

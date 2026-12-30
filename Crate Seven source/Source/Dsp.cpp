@@ -1,8 +1,10 @@
 #include "Dsp.h"
+#include "KeyModel.h"
 #include <thread>
 #include <mutex>
 #include <deque>
 #include <atomic>
+#include <complex>
 #include "../ThirdParty/signalsmith-stretch/signalsmith-stretch.h"
 #include <cmath>
 
@@ -71,7 +73,7 @@ PcmPtr decode (const juce::File& file, juce::String& error, double maxSeconds)
     if (peak < 1.0e-4f) { error = "That file is silent."; return {}; }
     b.applyGain (juce::jlimit (0.25f, 4.0f, 0.95f / peak));
 
-    auto p = std::make_shared<Pcm>();
+    auto p = std::make_shared<Pcm>(); p->fileSeconds = r->lengthInSamples / r->sampleRate;
     const double step = r->sampleRate / kSongSR;
     const int m = (int) (n / step);
     p->d.resize ((size_t) m * 2);
@@ -151,13 +153,39 @@ static std::vector<float> normalise (std::vector<float> x, int radius)
     return y;
 }
 
+// Where the bars start, and whether they have three or four beats.
+static void findBars (Analysis& a, const Flux& f)
+{
+    const int n = (int) a.features.size(); if (n < 12) return;
+    std::vector<double> low ((size_t) n), change ((size_t) n), chord ((size_t) n); int first = -1; double loudest = 0;
+    for (auto& x : a.features) loudest = juce::jmax (loudest, (double) x.level);
+    for (int i = 0; i < n; ++i)
+    {
+        if (first < 0 && a.features[(size_t) i].level > 0.05 * loudest) first = i;
+        const int c = (int) (a.beats[(size_t) i] * kSongSR / kHop); for (int k = c - 6; k <= c + 6; ++k) if (k >= 0 && k < (int) f.low.size()) low[(size_t) i] = juce::jmax (low[(size_t) i], (double) f.low[(size_t) k]);
+        if (i > 0) for (size_t q = 0; q < 12; ++q) change[(size_t) i] += std::abs (a.features[(size_t) i].chroma[q] - a.features[(size_t) i - 1].chroma[q]);
+    }
+    auto even = [n] (std::vector<double>& v) { double m = 1e-9; for (auto x : v) m += x / n; for (auto& x : v) x /= m; }; even (low); even (change);
+    auto repeats = [&] (int lag) { double xy = 0, xx = 1e-9; for (int i = 1; i + lag < n; ++i) { const double x = low[(size_t) i] + change[(size_t) i] - 2, y = low[(size_t) (i + lag)] + change[(size_t) (i + lag)] - 2; xy += x * y; xx += 0.5 * (x * x + y * y); } return xy / xx; };
+    a.beatsPerBar = n > 40 && repeats (3) > 0.2 && repeats (3) + repeats (6) > repeats (4) + repeats (8) + 0.3 ? 3 : 4;
+    const int bar = a.beatsPerBar; std::array<double, 4> phase {};
+    for (int i = bar; i + bar <= n; ++i)                                                         // the notes change at a bar line: a bar before against a bar after
+    {
+        double xy = 0, xx = 1e-9, yy = 1e-9; for (size_t q = 0; q < 12; ++q) { double x = 0, y = 0; for (int k = 0; k < bar; ++k) { x += a.features[(size_t) (i - 1 - k)].chroma[q]; y += a.features[(size_t) (i + k)].chroma[q]; } xy += x * y; xx += x * x; yy += y * y; }
+        chord[(size_t) i] = 1 - xy / std::sqrt (xx * yy);
+    }
+    even (chord); for (int i = 0; i < n; ++i) phase[(size_t) (i % bar)] += (low[(size_t) i] + chord[(size_t) i]) * bar / n;
+    phase[(size_t) (juce::jmax (0, first) % bar)] += 0.12;                                       // most songs start on a bar line
+    a.downbeat = (int) (std::max_element (phase.begin(), phase.begin() + bar) - phase.begin());
+}
+
 static void fillFeatures (const Pcm& p, Analysis& a, const Flux& f)
 {
     constexpr int order = 13, N = 1 << order;
     juce::dsp::FFT fft (order); static const auto win = hann (N);
     const int n = (int) a.beats.size();
     a.features.assign ((size_t) n, {});
-    std::vector<float> buf (2 * N); std::array<double, 12> total {};
+    std::vector<float> buf (2 * N);
     for (int i = 0; i < n; ++i)
     {
         auto& bf = a.features[(size_t) i];
@@ -181,30 +209,95 @@ static void fillFeatures (const Pcm& p, Analysis& a, const Flux& f)
             bf.chroma[(size_t) (((int) std::lround (midi) % 12 + 12) % 12)] += std::sqrt (m);
         }
         for (auto v : bf.chroma) norm = juce::jmax (norm, v);
-        for (int c = 0; c < 12; ++c) { bf.chroma[(size_t) c] /= norm; total[(size_t) c] += bf.chroma[(size_t) c] * bf.level; }
+        for (auto& v : bf.chroma) v /= norm;
     }
-    static const double maj[12] { 6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88 };
-    static const double min[12] { 6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17 };
-    auto corr = [&] (const double* prof, int root)
-    {
-        double mx = 0, my = 0; for (int i = 0; i < 12; ++i) { mx += total[(size_t) i]; my += prof[i]; } mx /= 12; my /= 12;
-        double xy = 0, xx = 1e-12, yy = 0;
-        for (int i = 0; i < 12; ++i) { const double x = total[(size_t) ((i + root) % 12)] - mx, y = prof[i] - my; xy += x * y; xx += x * x; yy += y * y; }
-        return xy / std::sqrt (xx * yy);
-    };
-    double best = -2;
-    for (int r = 0; r < 12; ++r)
-        for (int m = 0; m < 2; ++m) { const double c = corr (m ? min : maj, r); if (c > best) { best = c; a.key = r; a.minor = m == 1; } }
+    findBars (a, f);
+}
 
-    std::array<double, 4> phase {};
-    for (int i = 1; i + 1 < n; ++i)
+// The song's key: how strong each note is across the whole song, compared with what each of the 24 keys looks like (KeyModel.h).
+static void findKey (const Pcm& p, Analysis& a)
+{
+    constexpr int order = 14, N = 1 << order, hop = N / 2, notes = keymodel::notes, lowest = 24;
+    juce::dsp::FFT fft (order); const auto win = hann (N); std::vector<float> buf (2 * N);
+    struct Peak { float midi, size; int frame; }; std::vector<Peak> peaks; double cx = 0, cy = 0; std::vector<double> sum (2050);
+    for (int s = 0, frame = 0; s + N <= juce::jmax (N, p.frames()); s += hop, ++frame)
     {
-        double low = 0, change = 0; const int c = (int) (a.beats[(size_t) i] * kSongSR / kHop);
-        for (int k = c - 6; k <= c + 6; ++k) if (k >= 0 && k < (int) f.low.size()) low = juce::jmax (low, (double) f.low[(size_t) k]);
-        for (int q = 0; q < 12; ++q) change += std::abs (a.features[(size_t) i].chroma[(size_t) q] - a.features[(size_t) i - 1].chroma[(size_t) q]);
-        phase[(size_t) (i % 4)] += (low + 0.15 * change) / n;
+        std::fill (buf.begin(), buf.end(), 0.0f);
+        for (int k = 0; k < N; ++k) buf[(size_t) k] = 0.5f * (p.get (0, s + k) + p.get (1, s + k)) * win[(size_t) k];
+        fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+        for (int k = 0; k < 2048; ++k) sum[(size_t) k + 1] = sum[(size_t) k] + buf[(size_t) k];
+        for (int k = 14; k < 1600; ++k)                                                         // 38 Hz to 4.3 kHz
+        {
+            const float m = buf[(size_t) k], l = buf[(size_t) k - 1], r = buf[(size_t) k + 1]; if (m <= l || m < r) continue;
+            const int z0 = k * 3 / 4, z1 = juce::jmin (2048, k * 4 / 3 + 4); const float over = m / ((float) ((sum[(size_t) z1] - sum[(size_t) z0]) / (z1 - z0)) + 1e-3f);
+            if (over < 1.2f) continue;                                                           // no louder than what's around it: noise
+            const float midi = 69 + 12 * std::log2 ((k + 0.5f * (l - r) / (l - 2 * m + r - 1e-12f)) * (float) kSongSR / N / 440); peaks.push_back ({ midi, std::sqrt (m), frame });
+            const double q = juce::MathConstants<double>::twoPi * midi; cx += over * std::cos (q); cy += over * std::sin (q);
+        }
     }
-    a.downbeat = (int) (std::max_element (phase.begin(), phase.end()) - phase.begin());
+    const float tuning = (float) (std::atan2 (cy, cx) / juce::MathConstants<double>::twoPi);     // records are often a little sharp or flat
+    std::array<double, notes> total {};
+    for (size_t i = 0; i < peaks.size();)
+    {
+        std::array<float, notes> now {}; float top = 1e-9f; const int frame = peaks[i].frame;
+        for (; i < peaks.size() && peaks[i].frame == frame; ++i)
+        {
+            const float q = peaks[i].midi - tuning; const int z = (int) std::lround (q) - lowest; if (z < 0 || z >= notes) continue;
+            const float d = q - std::round (q), v = peaks[i].size * std::exp (-12 * d * d); now[(size_t) z] = juce::jmax (now[(size_t) z], v); top = juce::jmax (top, v);
+        }
+        for (int z = 0; z < notes; ++z) total[(size_t) z] += now[(size_t) z] / top;
+    }
+    double mean = 1e-9; for (auto v : total) mean += v / notes;
+    double best = -1e9;
+    for (int root = 0; root < 12; ++root)
+        for (int m = 0; m < 2; ++m)
+        {
+            double v = keymodel::bias[m];
+            for (int z = 0; z < notes; ++z) v += keymodel::weight[m][z] * std::sqrt (total[(size_t) (z / 12 * 12 + (z + root) % 12)] / mean);
+            if (v > best) { best = v; a.key = root; a.minor = m == 1; }
+        }
+}
+
+// Autocorrelation at half a beat, one beat and two beats, and how common each tempo is. Weights learned from 400 songs with known tempos.
+static double roughTempo (const std::vector<float>& env, double rate)
+{
+    const int n = (int) env.size(), maxLag = juce::jmin (n / 2, (int) (rate * 60 / 55 * 2) + 2);
+    std::vector<double> ac ((size_t) juce::jmax (1, maxLag + 1), 0.0);
+    for (int l = (int) (rate * 60 / 200 / 2) - 1; l <= maxLag; ++l) { double s = 0; for (int i = l; i < n; ++i) s += env[(size_t) i] * env[(size_t) (i - l)]; ac[(size_t) l] = s / (n - l); }
+    auto acAt = [&] (double l) { const int i = (int) l; if (i < 1 || i + 1 > maxLag) return 0.0; const double x = l - i; return ac[(size_t) i] * (1 - x) + ac[(size_t) i + 1] * x; };
+    static constexpr double usual[8][2] { { 62, -2.96 }, { 72, 2.01 }, { 84, 0.69 }, { 98, 1.45 }, { 114, 1.16 }, { 132, 1.98 }, { 155, -1.67 }, { 182, -1.11 } };
+    double best = -1e9, bpm = 100;
+    for (double b = 55; b <= 195; b *= 1.002)
+    {
+        const double lag = rate * 60 / b; double s = 6.60 * acAt (lag * 0.5) + 6.22 * acAt (lag) + 5.35 * acAt (lag * 2);
+        for (auto& u : usual) { const double o = std::log2 (b / u[0]) / 0.12; s += u[1] * std::exp (-0.5 * o * o); }
+        if (s > best) { best = s; bpm = b; }
+    }
+    return bpm;
+}
+
+// The pulse that fits the whole song best, close to a rough guess. Far finer than counting beats: a few hundredths of a BPM.
+static double steadyTempo (const std::vector<float>& env, double rate, double rough)
+{
+    const int n = (int) env.size(); if (n < rate * 8) return rough;
+    double best = -1, bpm = rough;
+    auto fit = [&] (double from, double to, double step)
+    {
+        for (double b = from; b <= to; b += step)
+        {
+            double s = 0;
+            for (int h : { 1, 2, 4 })
+            {
+                const std::complex<double> turn = std::polar (1.0, juce::MathConstants<double>::twoPi * h * b / 60 / rate); std::complex<double> z = 1, sum = 0;
+                for (int i = 0; i < n; ++i) { sum += (double) env[(size_t) i] * z; z *= turn; }
+                s += std::abs (sum);
+            }
+            if (s > best) { best = s; bpm = b; }
+        }
+    };
+    const double step = 15.0 * rate / n;                             // a quarter of what this length can tell apart
+    fit (rough * 0.97, rough * 1.03, step); fit (bpm - step, bpm + step, step / 8);
+    return bpm;
 }
 
 std::shared_ptr<Analysis> analyse (const Pcm& p)
@@ -215,18 +308,7 @@ std::shared_ptr<Analysis> analyse (const Pcm& p)
     const int n = (int) env.size();
     const double dur = p.frames() / kSongSR;
 
-    // Autocorrelation, with a mild preference for tempos near 105 BPM.
-    const int maxLag = juce::jmin (n / 2, (int) (f.rate * 60 / 40 * 2));
-    std::vector<double> ac ((size_t) juce::jmax (1, maxLag + 1), 0.0);
-    for (int l = 1; l <= maxLag; ++l) { double s = 0; for (int i = l; i < n; ++i) s += env[(size_t) i] * env[(size_t) (i - l)]; ac[(size_t) l] = s / (n - l); }
-    auto acAt = [&] (double l) { const int i = (int) l; if (i < 1 || i + 1 > maxLag) return 0.0; const double x = l - i; return ac[(size_t) i] * (1 - x) + ac[(size_t) i + 1] * x; };
-    double best = -1, bpm = 100;
-    for (double b = 55; b <= 190; b *= 1.002)
-    {
-        const double lag = f.rate * 60 / b, o = std::log2 (b / 105.0);
-        const double s = (acAt (lag) + 0.5 * acAt (lag * 2) + 0.35 * acAt (lag * 0.5)) * std::exp (-0.5 * o * o / (0.7 * 0.7));
-        if (s > best) { best = s; bpm = b; }
-    }
+    const double bpm = steadyTempo (env, f.rate, roughTempo (env, f.rate));
 
     // Dynamic-programming beat tracker, so it can follow a live drummer.
     const double period = f.rate * 60 / bpm;
@@ -249,21 +331,30 @@ std::shared_ptr<Analysis> analyse (const Pcm& p)
     }
     if (beats.size() < 4) { beats.clear(); for (double t = 0; t < juce::jmax (dur, 240 / bpm); t += 60 / bpm) beats.push_back (t); }
 
-    // If the beats sit on a straight line it was cut to a click: use the exact grid.
+    // If one unchanging pulse fits as well as the tracked beats do, the song was made to a click: use the exact grid.
     const int m = (int) beats.size();
     double sx = 0, sy = 0, sxx = 0, sxy = 0;
     for (int i = 0; i < m; ++i) { sx += i; sy += beats[(size_t) i]; sxx += (double) i * i; sxy += i * beats[(size_t) i]; }
-    const double slope = (m * sxy - sx * sy) / (m * sxx - sx * sx), icpt = (sy - slope * sx) / m;
-    std::vector<double> dev; for (int i = 0; i < m; ++i) dev.push_back (std::abs (beats[(size_t) i] - (icpt + slope * i)));
-    std::nth_element (dev.begin(), dev.begin() + m * 9 / 10, dev.end());
-    if (dev[(size_t) (m * 9 / 10)] < 0.022) for (int i = 0; i < m; ++i) beats[(size_t) i] = icpt + slope * i;
-    a->bpm = 60.0 / slope;
+    double slope = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+    auto hit = [&] (double t) { const int c = (int) std::lround ((t - 0.003) * kSongSR / kHop); float v = 0; for (int k = c - 1; k <= c + 1; ++k) if (k >= 0 && k < n) v = juce::jmax (v, env[(size_t) k]); return (double) v; };
+    auto fitOf = [&] (double t0, double p) { double v = 0; int c = 0; for (double t = t0; t < dur; t += p, ++c) v += hit (t); return v / juce::jmax (1, c); };
+    double tracked = 0; for (auto t : beats) tracked += hit (t) / m;
+    const double beat = 60 / bpm; double phase = 0, grid = -1;
+    for (double o = 0; o < beat; o += 0.003) if (const double v = fitOf (o, beat); v > grid) { grid = v; phase = o; }
+    if (grid >= 0.7 * tracked)
+    {
+        double a = phase; while (a > phase - 0.006 && fitOf (a - 0.001, beat) >= grid) a -= 0.001;                       // middle of the best stretch
+        double z = phase; while (z < phase + 0.006 && fitOf (z + 0.001, beat) >= grid) z += 0.001;
+        slope = beat; beats.clear(); for (double t = 0.5 * (a + z); t < dur; t += beat) beats.push_back (t);
+    }
+    a->bpm = grid >= 0.5 * tracked ? bpm : 60.0 / slope;                             // a drummer who drifts: the average
 
     const double step0 = slope;
     while (beats.front() - step0 > -0.03) beats.insert (beats.begin(), beats.front() - step0);
     while (beats.back() + step0 < dur + step0) beats.push_back (beats.back() + step0);
     a->beats = std::move (beats);
-    fillFeatures (p, *a, f);
+    std::thread key ([&] { findKey (p, *a); });
+    fillFeatures (p, *a, f); key.join();
     return a;
 }
 
@@ -284,24 +375,39 @@ std::shared_ptr<Analysis> withFeatures (const Pcm& p, Analysis a)
 }
 
 // ---------------------------------------------------------------- choosing chops
+// How well a stretch loops, 0 to 1: what follows it should sound like its start, and it shouldn't run across a change of section.
+static double loopFit (const Analysis& a, int start, int len)
+{
+    const int n = (int) a.features.size(), look = juce::jmin (a.beatsPerBar, len); double same = 0, lo = 1e9, hi = 1e-6;
+    for (int i = 0; i < look && start + len + i < n; ++i)
+    {
+        const auto& x = a.features[(size_t) (start + i)]; const auto& y = a.features[(size_t) (start + len + i)]; double xy = 0, xx = 1e-9, yy = 1e-9;
+        for (size_t c = 0; c < 12; ++c) { xy += x.chroma[c] * y.chroma[c]; xx += x.chroma[c] * x.chroma[c]; yy += y.chroma[c] * y.chroma[c]; }
+        auto alike = [] (float p, float q) { return juce::jmin (p, q) / (juce::jmax (p, q) + 1e-6f); };
+        same += xy / std::sqrt (xx * yy) * (0.5 + 0.25 * alike (x.level, y.level) + 0.25 * alike (x.flux, y.flux)) / look;
+    }
+    for (int b = 0; b < len; b += look) { double e = 0; for (int i = b; i < juce::jmin (len, b + look); ++i) e = juce::jmax (e, (double) a.features[(size_t) (start + i)].level); lo = juce::jmin (lo, e); hi = juce::jmax (hi, e); }
+    return same * (0.4 + 0.6 * lo / hi);
+}
+
 PadSpec pickChop (const Analysis& a, int kind, double beats, const std::vector<double>& avoid, juce::Random& rng)
 {
     PadSpec s; s.kind = kind; s.beats = beats;
     const int n = (int) a.features.size(), len = juce::jmax (1, (int) std::ceil (beats));
-    const int grid = kind == PadSpec::Wild ? 1 : juce::jmin (4, len);
+    const int bar = a.beatsPerBar, grid = kind == PadSpec::Wild ? 1 : juce::jmin (bar, len);
     float maxLevel = 1e-6f, maxFlux = 1e-6f;
     for (auto& f : a.features) { maxLevel = juce::jmax (maxLevel, f.level); maxFlux = juce::jmax (maxFlux, f.flux); }
     double best = -1e9;
     for (int st = a.downbeat % grid; st + len < n; st += grid)
     {
-        float level = 0, flux = 0; double loop = 0, near = 0;
+        float level = 0, flux = 0; double near = 0;
         for (int i = st; i < st + len; ++i) { level += a.features[(size_t) i].level; flux += a.features[(size_t) i].flux; }
         level /= len * maxLevel; flux /= len * maxFlux;
-        for (int c = 0; c < 12; ++c) loop += a.features[(size_t) st].chroma[(size_t) c] * a.features[(size_t) (st + len)].chroma[(size_t) c];
+        const double loop = loopFit (a, st, len);
         for (auto v : avoid) { const double d = std::abs (v - st); near += d < 1 ? 6.0 : 1.2 * std::exp (-d / (n * 0.06 + 1)); }
         const double quiet = level < 0.12f ? 3.0 : 0.0;
-        const double sc = (kind == PadSpec::Break ? 2.4 * flux + 0.4 * level : 0.9 * level + 0.5 * flux + 0.12 * loop)
-                        - near - quiet + rng.nextDouble() * (kind == PadSpec::Wild ? 2.5 : 0.7);
+        const double sc = (kind == PadSpec::Break ? 2.4 * flux + 0.4 * level : 0.9 * level + 0.5 * flux + 1.6 * loop)
+                        - near - quiet + rng.nextDouble() * (kind == PadSpec::Wild ? 2.5 : 0.5);
         if (sc > best) { best = sc; s.startBeat = st; }
     }
     if (kind == PadSpec::Break) s.stemMask = 1 << Drums;
@@ -313,14 +419,15 @@ Pads autoChop (const Analysis& a, juce::Random& rng)
 {
     Pads p; std::vector<double> used; std::vector<PadSpec> loops;
     const int n = (int) a.features.size();
-    for (double b : { 16.0, 8.0, 8.0, 4.0, 4.0 })
+    const double bar = a.beatsPerBar;
+    for (double b : { bar * 4, bar * 2, bar * 2, bar, bar })
     {
         while (b > 1 && b * 3 > n) b /= 2;
         loops.push_back (pickChop (a, PadSpec::Loop, b, used, rng)); used.push_back (loops.back().startBeat);
     }
     std::sort (loops.begin(), loops.end(), [] (auto& x, auto& y) { return x.startBeat < y.startBeat; });
     for (int i = 0; i < 5; ++i) p[(size_t) i] = loops[(size_t) i];
-    p[5] = pickChop (a, PadSpec::Break, n > 12 ? 4 : 2, used, rng); used.push_back (p[5].startBeat);
+    p[5] = pickChop (a, PadSpec::Break, n > 12 ? bar : 2, used, rng); used.push_back (p[5].startBeat);
     p[6] = pickChop (a, PadSpec::Wild, n > 12 ? 2 : 1, used, rng);
     return p;
 }
@@ -423,11 +530,36 @@ juce::String renderKey (const Song& s, const PadSpec& p, const RenderSettings& r
     return k;
 }
 
+// The hit nearest a beat, so a chop starts right on it: musicians play a little early or late. Returns the beat itself if there is no clear hit.
+double hitNear (const Pcm& p, double t)
+{
+    constexpr int step = 44, side = 45, before = 6, after = 4;                                   // 1 ms steps, up to 45 ms either way
+    const int at = (int) std::lround (t * kSongSR), n = 2 * side + before + after; std::array<double, (size_t) (2 * side + before + after)> e {};
+    for (int i = 0; i < n; ++i) { const int s = at + (i - side - before) * step; for (int k = 0; k < step; ++k) { const double v = p.get (0, s + k) + p.get (1, s + k); e[(size_t) i] += v * v; } }
+    double loudest = 1e-9; for (int i = before; i + after <= n; ++i) { double z = 0; for (int k = 0; k < after; ++k) z += e[(size_t) (i + k)]; loudest = juce::jmax (loudest, z); }
+    double best = 0; int found = -1;
+    for (int i = before; i + after <= n; ++i)
+    {
+        double b = 1e-7 * step, z = 1e-7 * step; for (int k = 1; k <= before; ++k) b += e[(size_t) (i - k)] * after / before; for (int k = 0; k < after; ++k) z += e[(size_t) (i + k)];
+        const double rise = std::log2 (z / b), off = (i - side - before) / 30.0, sc = rise * std::sqrt (z / loudest) * std::exp (-0.5 * off * off);
+        if (rise > 1.5 && sc > best) { best = sc; found = i; }
+    }
+    if (found < 0) return t;
+    while (found + 1 < n && e[(size_t) found] < 0.1 * *std::max_element (e.begin() + found, e.begin() + juce::jmin (n, found + after))) ++found;        // the first loud millisecond
+    return (at + (found - side - before) * step) / kSongSR;
+}
+
 std::shared_ptr<RenderedPad> renderPad (const Song& s, const PadSpec& p, const RenderSettings& r)
 {
     auto out = std::make_shared<RenderedPad>();
     out->key = renderKey (s, p, r); out->sampleRate = r.sampleRate; out->beats = p.beats; out->split = s.hasStems;
-    const double t0 = s.an->timeOfBeat (p.startBeat), t1 = s.an->timeOfBeat (p.startBeat + p.beats), srcDur = juce::jmax (0.02, t1 - t0);
+    double t0 = s.an->timeOfBeat (p.startBeat), t1 = s.an->timeOfBeat (p.startBeat + p.beats);
+    if (p.beats >= 1)                                                               // from hit to hit, so it triggers tightly and loops without a stumble
+    {
+        const double h0 = hitNear (*s.full, t0), h1 = hitNear (*s.full, t1); const bool both = std::abs ((h1 - h0) / (t1 - t0) - 1) < 0.02;
+        t1 = both ? h1 : t1 + h0 - t0; t0 = h0;
+    }
+    const double srcDur = juce::jmax (0.02, t1 - t0);
     const double semis = p.semis + r.semitones, factor = std::pow (2.0, semis / 12.0);
     double dstDur = r.targetBpm > 0 ? p.beats * 60.0 / r.targetBpm : srcDur;
     if (r.tape) dstDur /= factor;                                                   // tape: pitch and speed move together

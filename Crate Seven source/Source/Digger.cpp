@@ -1,8 +1,13 @@
 #include "Digger.h"
 #include "YouTube.h"
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <thread>
 
-static const char* userAgent = "User-Agent: CrateSeven/1.3 (audio plugin)";
+static const char* userAgent = "User-Agent: CrateSeven/1.5 (audio plugin)";
 
 juce::var Digger::getJson (const juce::URL& url, const juce::String& headers, juce::String& error, const juce::String& site)
 {
@@ -253,15 +258,156 @@ bool Digger::download (RecordInfo& r, const juce::File& folder, juce::String& er
     r.file = dest; return true;
 }
 
+// Every song under a folder, until `use` returns false. Ten times faster than JUCE's folder iterator on a big library.
+static bool eachSong (const juce::File& folder, const std::function<bool (RecordInfo&, const std::filesystem::path&)>& use)
+{
+    namespace fs = std::filesystem; const juce::StringArray kinds { ".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3", ".m4a" }; std::error_code e, skip;
+    for (fs::recursive_directory_iterator i (fs::u8path (folder.getFullPathName().toStdString()), fs::directory_options::skip_permission_denied, e), end; ! e && i != end; i.increment (e))
+    {
+        const auto path = juce::String::fromUTF8 (i->path().u8string().c_str()); if (! kinds.contains (path.fromLastOccurrenceOf (".", true, false), true) || ! i->is_regular_file (skip)) continue;
+        RecordInfo r; r.file = juce::File (path); if (r.file.getFileName().startsWith ("._")) continue;
+        r.source = "My folder"; r.id = path; r.title = r.file.getFileNameWithoutExtension(); r.style = r.file.getParentDirectory().getFileName(); if (! use (r, i->path())) return false;
+    }
+    return true;
+}
+
 juce::Array<RecordInfo> Digger::scanFolder (const juce::File& folder, juce::Random& rng)
 {
     juce::Array<RecordInfo> out;
-    for (const auto& e : juce::RangedDirectoryIterator (folder, true, "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.m4a"))
-    {
-        RecordInfo i; i.file = e.getFile(); i.source = "My folder"; i.id = i.file.getFullPathName();
-        i.title = i.file.getFileNameWithoutExtension(); i.style = i.file.getParentDirectory().getFileName();
-        out.add (i); if (out.size() >= 5000) break;
-    }
+    eachSong (folder, [&] (RecordInfo& r, const std::filesystem::path&) { out.add (r); return out.size() < 5000; });
     for (int i = out.size(); --i > 0;) out.swap (i, rng.nextInt (i + 1));
+    return out;
+}
+
+// ---------------------------------------------------------------- tempo and key search
+int parseKey (const juce::String& typed)
+{
+    const auto t = typed.trim().replace (juce::String::fromUTF8 ("\xe2\x99\xaf"), "#").replace (juce::String::fromUTF8 ("\xe2\x99\xad"), "b"); if (t.isEmpty()) return -1;
+    if (juce::CharacterFunctions::isDigit (t[0]))                                                // "8A" on the key wheel, or "1m"/"1d" as Traktor writes it
+    {
+        const int hour = t.getIntValue(); const auto side = t.trimCharactersAtStart ("0123456789"); if (hour < 1 || hour > 12 || side.length() != 1) return -1;
+        const auto c = juce::CharacterFunctions::toLowerCase (side[0]); const bool open = c == 'm' || c == 'd'; if (! open && c != 'a' && c != 'b') return -1;
+        const int h = open ? (hour + 6) % 12 + 1 : hour, from = c == 'a' || c == 'm' ? 12 : 0; for (int k = from; k < from + 12; ++k) if (wheelHour (k) == h) return k; return -1;
+    }
+    static const int notes[7] { 9, 11, 0, 2, 4, 5, 7 }; if (t[0] < 'A' || t[0] > 'G') return -1;
+    int k = notes[t[0] - 'A']; auto rest = t.substring (1); if (rest.startsWith ("#")) { ++k; rest = rest.substring (1); } else if (rest.startsWith ("b")) { k += 11; rest = rest.substring (1); }
+    k %= 12; rest = rest.trim(); if (rest.isEmpty() || rest == "M" || rest.equalsIgnoreCase ("maj") || rest.equalsIgnoreCase ("major")) return k;
+    return rest == "m" || rest.equalsIgnoreCase ("min") || rest.equalsIgnoreCase ("minor") ? k + 12 : -1;
+}
+
+void readSearch (const juce::String& typed, DigFilter& f)
+{
+    auto words = juce::StringArray::fromTokens (typed.replaceCharacter (',', ' '), true); words.removeEmptyStrings(); juce::StringArray rest, unsure;
+    auto tempo = [&] (const juce::String& w) { const auto a = w.upToFirstOccurrenceOf ("-", false, false), b = w.fromFirstOccurrenceOf ("-", false, false); const char* digits = "0123456789."; if (a.isEmpty() || ! a.containsOnly (digits) || ! b.containsOnly (digits)) return false; const double x = a.getDoubleValue(), y = b.isEmpty() ? x : b.getDoubleValue(); if (x < 40 || y > 220 || y < x) return false; f.bpmFrom = b.isEmpty() ? x * 0.97 : x; f.bpmTo = b.isEmpty() ? x * 1.03 : y; return true; };
+    for (int i = 0; i < words.size(); ++i)
+    {
+        const auto w = words[i], next = words[i + 1]; const bool mode = next.equalsIgnoreCase ("minor") || next.equalsIgnoreCase ("major") || next.equalsIgnoreCase ("min") || next.equalsIgnoreCase ("maj");
+        if (next.equalsIgnoreCase ("bpm") && tempo (w)) { ++i; continue; }
+        if (w.endsWithIgnoreCase ("bpm") && tempo (w.dropLastCharacters (3))) continue;
+        if (const int k = mode ? parseKey (w + " " + next) : w.length() > 1 ? parseKey (w) : -1; k >= 0) { f.keys.addIfNotAlreadyThere (k); if (mode) ++i; continue; }
+        if (parseKey (w) >= 0 || w.containsOnly ("0123456789.-")) unsure.add (w); else rest.add (w);
+    }
+    for (auto& w : unsure) { const int k = parseKey (w); if (! rest.isEmpty()) rest.add (w); else if (k >= 0) f.keys.addIfNotAlreadyThere (k); else if (! tempo (w)) rest.add (w); }      // "A" or "50" next to other words is part of a name
+    f.text = rest.joinIntoString (" ");
+}
+
+static juce::String tagText (const juce::uint8* d, int n)
+{
+    if (n < 2) return {}; const auto* c = reinterpret_cast<const char*> (d + 1); --n;
+    if (d[0] == 1 || d[0] == 2) { juce::String s; bool big = d[0] == 2; int i = 0; if (n >= 2 && d[1] == 0xff && d[2] == 0xfe) i = 2; else if (n >= 2 && d[1] == 0xfe && d[2] == 0xff) { big = true; i = 2; } for (; i + 1 < n; i += 2) { const auto u = (juce::juce_wchar) (big ? d[1 + i] << 8 | d[2 + i] : d[2 + i] << 8 | d[1 + i]); if (u == 0) break; s << u; } return s.trim(); }
+    if (d[0] == 3) return juce::String::fromUTF8 (c, (int) strnlen (c, (size_t) n)).trim();
+    juce::String s; for (int i = 0; i < n && c[i] != 0; ++i) s << (juce::juce_wchar) (juce::uint8) c[i]; return s.trim();
+}
+
+bool Digger::readTags (const juce::File& file, RecordInfo& r)
+{
+    juce::FileInputStream in (file); if (! in.openedOk()) return false;
+    auto use = [&] (const juce::String& name, const juce::String& v)
+    {
+        if (v.isEmpty()) return;
+        if (name == "TIT2" || name == "TT2" || name == "TITLE") r.title = v; else if (name == "TPE1" || name == "TP1" || name == "ARTIST") r.artist = v;
+        else if (name == "TBPM" || name == "TBP" || name == "BPM") { const double b = v.getDoubleValue(); if (b >= 40 && b <= 220) r.bpm = b; }
+        else if (name == "TKEY" || name == "TKE" || name == "INITIALKEY") r.key = parseKey (v);
+    };
+    juce::uint8 h[12] {}; if (in.read (h, 12) != 12) return false;
+    if (memcmp (h, "fLaC", 4) == 0)
+    {
+        in.setPosition (4);
+        for (bool last = false; ! last && ! in.isExhausted();)
+        {
+            juce::uint8 b[4]; if (in.read (b, 4) != 4) break; last = (b[0] & 0x80) != 0; const int size = b[1] << 16 | b[2] << 8 | b[3]; const auto end = in.getPosition() + size;
+            if ((b[0] & 0x7f) == 4 && size < 1 << 22) { const int vendor = juce::jlimit (0, size, in.readInt()); in.skipNextBytes (vendor); const int count = in.readInt(); for (int i = 0; i < count && in.getPosition() < end; ++i) { const int len = in.readInt(); if (len < 0 || in.getPosition() + len > end) break; if (len > 2000) { in.skipNextBytes (len); continue; } juce::MemoryBlock m; in.readIntoMemoryBlock (m, len); const auto s = m.toString(); use (s.upToFirstOccurrenceOf ("=", false, false).toUpperCase(), s.fromFirstOccurrenceOf ("=", false, false).trim()); } return true; }
+            in.setPosition (end);
+        }
+        return true;
+    }
+    juce::int64 at = 0;
+    if (memcmp (h, "FORM", 4) == 0)                                                              // AIFF keeps its ID3 tag in a chunk
+    {
+        at = -1; for (juce::int64 p = 12; p + 8 < in.getTotalLength();) { in.setPosition (p); char id[4]; if (in.read (id, 4) != 4) break; const auto size = (juce::uint32) in.readIntBigEndian(); if (memcmp (id, "ID3", 3) == 0) { at = p + 8; break; } p += 8 + (juce::int64) size + (size & 1); }
+        if (at < 0) return true;
+    }
+    in.setPosition (at); if (in.read (h, 10) != 10 || memcmp (h, "ID3", 3) != 0) return true;
+    auto seven = [] (const juce::uint8* b) { return (b[0] & 127) << 21 | (b[1] & 127) << 14 | (b[2] & 127) << 7 | (b[3] & 127); };
+    const int version = h[3], head = version == 2 ? 6 : 10; const auto end = at + 10 + seven (h + 6);
+    if (version > 2 && (h[5] & 0x40)) { juce::uint8 b[4]; if (in.read (b, 4) != 4) return true; in.skipNextBytes (version == 4 ? seven (b) - 4 : (int) (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3])); }
+    while (in.getPosition() + head < end)
+    {
+        juce::uint8 b[10]; if (in.read (b, head) != head || b[0] == 0) break;
+        const int size = version == 2 ? b[3] << 16 | b[4] << 8 | b[5] : version == 4 ? seven (b + 4) : (int) ((juce::uint32) b[4] << 24 | (juce::uint32) b[5] << 16 | (juce::uint32) b[6] << 8 | b[7]); if (size < 0 || in.getPosition() + size > end) break;
+        if (b[0] == 'T' && size < 4000) { juce::HeapBlock<juce::uint8> t ((size_t) juce::jmax (1, size)); if (in.read (t, size) != size) break; use (juce::String (reinterpret_cast<const char*> (b), version == 2 ? 3 : 4), tagText (t, size)); } else in.skipNextBytes (size);
+    }
+    return true;
+}
+
+// One line per song: path, when it last changed, tempo, key, title, artist.
+static std::map<juce::String, juce::StringArray> loadIndex (const juce::File& f)
+{
+    std::map<juce::String, juce::StringArray> m; juce::StringArray lines; f.readLines (lines);
+    for (auto& l : lines) if (auto t = juce::StringArray::fromTokens (l, "\t", ""); t.size() == 6) m[t[0].convertToPrecomposedUnicode()] = t;      // the same accented name can be spelled two ways
+    return m;
+}
+static juce::StringArray indexLine (const RecordInfo& r, const juce::String& changed) { auto flat = [] (const juce::String& s) { return s.replaceCharacters ("\t\r\n", "   "); }; return { r.file.getFullPathName(), changed, juce::String (r.bpm, 2), juce::String (r.key), flat (r.title), flat (r.artist) }; }
+static juce::CriticalSection indexLock;
+static juce::String changedAt (const std::filesystem::path& p) { std::error_code e; const auto t = std::filesystem::last_write_time (p, e); return e ? juce::String ("0") : juce::String ((juce::int64) std::chrono::duration_cast<std::chrono::seconds> (t.time_since_epoch()).count()); }
+
+void Digger::remember (const juce::File& index, const RecordInfo& r)
+{
+    if (! r.file.existsAsFile() || r.file.getFullPathName().containsAnyOf ("\t\r\n")) return;
+    const juce::ScopedLock l (indexLock); index.getParentDirectory().createDirectory(); index.appendText (indexLine (r, changedAt (std::filesystem::u8path (r.file.getFullPathName().toStdString()))).joinIntoString ("\t") + "\n", false, false, "\n");      // a later line wins
+}
+
+juce::Array<RecordInfo> Digger::searchFolder (const juce::File& folder, const juce::File& index, const DigFilter& f, const std::function<bool (int)>& keepGoing)
+{
+    std::map<juce::String, juce::StringArray> known; { const juce::ScopedLock l (indexLock); known = loadIndex (index); }
+    std::vector<RecordInfo> songs; std::vector<juce::String> changed; std::vector<size_t> fresh;
+    if (! eachSong (folder, [&] (RecordInfo& r, const std::filesystem::path& p)
+    {
+        if (r.id.containsAnyOf ("\t\r\n")) return true;
+        changed.push_back (changedAt (p));
+        if (const auto it = known.find (r.id.convertToPrecomposedUnicode()); it != known.end() && it->second[1] == changed.back()) { const auto& t = it->second; r.bpm = t[2].getDoubleValue(); r.key = juce::jlimit (-1, 23, t[3].getIntValue()); r.title = t[4]; r.artist = t[5]; }
+        else fresh.push_back (songs.size());
+        songs.push_back (r); return songs.size() % 1000 != 0 || keepGoing ((int) songs.size());
+    })) return {};
+
+    std::atomic<size_t> next { 0 }; std::atomic<bool> stopped { false }; std::vector<char> read (songs.size(), 0); std::vector<std::thread> readers;
+    for (int k = 0; k < 6 && ! fresh.empty(); ++k) readers.emplace_back ([&] { for (size_t i; ! stopped && (i = next++) < fresh.size();) { readTags (songs[fresh[i]].file, songs[fresh[i]]); read[fresh[i]] = 1; } });
+    while (! readers.empty() && ! stopped && next < fresh.size()) { if (! keepGoing ((int) (songs.size() - fresh.size() + juce::jmin (next.load(), fresh.size())))) stopped = true; juce::Thread::sleep (50); }
+    for (auto& t : readers) t.join();
+    juce::String added; for (auto i : fresh) if (read[i]) added << indexLine (songs[i], changed[i]).joinIntoString ("\t") << "\n";
+    if (added.isNotEmpty()) { const juce::ScopedLock l (indexLock); index.getParentDirectory().createDirectory(); index.appendText (added, false, false, "\n"); }
+
+    juce::Array<RecordInfo> out; const auto words = yt::wordsOf (f.text);
+    for (auto& r : songs)
+    {
+        if (! f.keys.isEmpty()) { bool fits = false; for (auto k : f.keys) fits = fits || keyDistance (r.key, k) < 2; if (! fits) continue; }
+        if (f.bpmTo > 0) { bool fits = false; for (double x : { 1.0, 2.0, 0.5 }) fits = fits || (r.bpm * x >= f.bpmFrom && r.bpm * x <= f.bpmTo); if (! fits) continue; }
+        if (! words.isEmpty()) { const auto has = yt::wordsOf (r.title + " " + r.artist + " " + r.file.getFileNameWithoutExtension() + " " + r.style); bool all = true; for (auto& w : words) all = all && has.contains (w); if (! all) continue; }
+        out.add (r);
+    }
+    if (stopped) return {};
+    const double middle = 0.5 * (f.bpmFrom + f.bpmTo); auto rank = [&] (const RecordInfo& r) { int k = 2; for (auto x : f.keys) k = juce::jmin (k, keyDistance (r.key, x)); return (f.keys.isEmpty() ? 0 : k) * 1000.0 + (f.bpmTo > 0 ? juce::jmin (500.0, std::abs (r.bpm - middle)) : 0); };      // same key first, then the closest tempo
+    std::stable_sort (out.begin(), out.end(), [&] (const RecordInfo& a, const RecordInfo& b) { return rank (a) < rank (b); });
+    if (out.size() > 500) out.removeRange (500, out.size() - 500);
     return out;
 }

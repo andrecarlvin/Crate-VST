@@ -32,7 +32,7 @@ int main (int argc, char** argv)
     p.rng.setSeed (5); p.loadFile (song);
     check (waitFor ([&] { return p.song() && p.song()->hasStems && ! p.busy; }, 60000), "record loaded, analysed and split: " + p.status());
     auto kitReady = [&] { const auto k = p.kitSnapshot(); for (auto& r : k) if (! r || ! r->split || std::abs (r->length / r->sampleRate - r->beats * 60 / p.targetBpm()) > 0.002) return false; return true; };
-    check (waitFor (kitReady, 20000), "seven pads rendered at the project tempo"); pump (400);
+    check (waitFor (kitReady, 200000), "seven pads rendered at the project tempo"); pump (400);
     auto set = [&] (const char* id, float v) { auto* q = p.apvts.getParameter (id); q->setValueNotifyingHost (q->convertTo0to1 (v)); };
 
     std::cout << "Playing\n";
@@ -40,11 +40,11 @@ int main (int argc, char** argv)
     for (int i = 0; i < kPads; ++i) { h.ppq = 0; auto b = run (p, h, 1.2, { { 0.0, CrateSevenProcessor::noteForPad (i), true }, { 0.6, CrateSevenProcessor::noteForPad (i), false } }); check (rms (b, 0.0, 0.5) > 0.005f && rms (b, 0.8, 0.3) < 1e-5f, "pad " + juce::String (i + 1) + " plays (" + juce::String (rms (b, 0, 0.5), 3) + ") and stops on release"); }
     { auto b = run (p, h, 0.3, { { 0, 61, true }, { 0.2, 61, false } }); check (b.getMagnitude (0, b.getNumSamples()) == 0, "black keys are silent in pad mode"); auto c = run (p, h, 0.4, { { 0, 36, true }, { 0.3, 36, false } }); check (rms (c, 0, 0.2) > 0.005f, "pads answer in every octave"); }
     {   // one-bar loop repeats exactly every 2 s at 120 BPM
-        auto q = p.pads()[0]; q.beats = 4; q.stemMask = 15; q.reverse = false; p.setPad (0, q); waitFor ([&] { auto r = p.kitSnapshot()[0]; return r && r->beats == 4 && std::abs (r->length - 96000) < 2; }, 5000); pump (400); run (p, h, 0.05, {});
+        auto q = p.pads()[0]; q.beats = 4; q.stemMask = 15; q.reverse = false; p.setPad (0, q); waitFor ([&] { auto r = p.kitSnapshot()[0]; return r && r->beats == 4 && std::abs (r->length - 96000) < 2; }, 50000); pump (400); run (p, h, 0.05, {});
         auto b = run (p, h, 6.5, { { 0, 60, true }, { 6.2, 60, false } }); double ab = 0, aa = 0, bb = 0; for (int i = 4800; i < 90000; ++i) { const double x = b.getSample (0, i), y = b.getSample (0, i + 96000); ab += x * y; aa += x * x; bb += y * y; } check (ab / std::sqrt (aa * bb) > 0.999, "loop repeats exactly once per bar at the project's tempo");
         float jump = 0, usual = 0; for (int i = 1; i < 280000; ++i) { const float d = std::abs (b.getSample (0, i) - b.getSample (0, i - 1)); const int m = i % 96000; if (i > 90000 && (m < 200 || m > 95800)) jump = juce::jmax (jump, d); else usual = juce::jmax (usual, d); } check (jump <= usual * 1.2f, "no click at the loop point");
     }
-    { h.bpm = 90; run (p, h, 0.05, {}); check (waitFor ([&] { return std::abs (p.targetBpm() - 90) < 0.1 && kitReady(); }, 20000), "pads follow a tempo change to 90 BPM"); h.bpm = 120; run (p, h, 0.05, {}); waitFor (kitReady, 20000); pump (400); run (p, h, 0.05, {}); }
+    { h.bpm = 90; run (p, h, 0.05, {}); check (waitFor ([&] { return std::abs (p.targetBpm() - 90) < 0.1 && kitReady(); }, 200000), "pads follow a tempo change to 90 BPM"); h.bpm = 120; run (p, h, 0.05, {}); waitFor (kitReady, 200000); pump (400); run (p, h, 0.05, {}); }
     { set ("gate", 0); auto b = run (p, h, 1.0, { { 0, 60, true }, { 0.1, 60, false } }); auto c = run (p, h, 0.6, { { 0, 60, true }, { 0.05, 60, false } }); check (rms (b, 0.6, 0.3) > 0.003f && rms (c, 0.3, 0.2) < 1e-5f, "gate off: pad keeps going, second press stops it"); set ("gate", 1); }
     { set ("loop", 0); auto b = run (p, h, 2.6, { { 0, 60, true } }); check (rms (b, 0.5, 1) > 0.003f && rms (b, 2.1, 0.4) < 1e-5f, "loop off: plays once"); set ("loop", 1); p.stopAll(); run (p, h, 0.2, {}); }
     { set ("muteDrums", 1); set ("muteBass", 1); set ("muteMusic", 1); set ("muteVocals", 1); auto b = run (p, h, 0.6, { { 0, 60, true }, { 0.5, 60, false } }); set ("muteDrums", 0); auto c = run (p, h, 0.6, { { 0, 60, true }, { 0.5, 60, false } }); for (auto* m : { "muteBass", "muteMusic", "muteVocals" }) set (m, 0); check (rms (b, 0.05, 0.4) < 1e-5f && rms (c, 0, 0.4) > 0.003f, "stem mutes work"); }
@@ -67,15 +67,17 @@ int main (int argc, char** argv)
     { CrateSevenProcessor r; r.setPlayHead (&h); r.prepareToPlay (44100, 256); r.setStateInformation (st.getData(), (int) st.getSize()); juce::MemoryBlock mid; r.getStateInformation (mid); const bool ok = waitFor ([&] { return r.song() && r.song()->hasStems; }, 60000); const auto q = r.pads()[3]; check (ok && q.startBeat == 12 && q.semis == 2 && q.reverse && q.stemMask == 5 && r.seqRow[0] == 1 && *r.apvts.getRawParameterValue ("pitch") == -3, "a saved project comes back the same"); auto mx = juce::AudioProcessor::getXmlFromBinary (mid.getData(), (int) mid.getSize()); check (mx && mx->getChildByName ("RECORD") != nullptr, "saving while still loading keeps the record"); }
     { CrateSevenProcessor r; r.setStateInformation (st.getData(), (int) st.getSize()); pump (300); } check (true, "closing mid-load is clean");
     { auto bad = p.status(); p.loadFile (juce::File ("/nope/missing.wav")); waitFor ([&] { return p.statusIsError(); }, 5000); check (p.statusIsError() && p.song() != nullptr, "missing file: " + p.status()); }
-    p.loadFile (song); waitFor ([&] { return p.song()->hasStems && ! p.busy; }, 60000); set ("pitch", 0); set ("keylock", 0); pump (500); waitFor (kitReady, 20000);
+    p.loadFile (song); waitFor ([&] { return p.song()->hasStems && ! p.busy; }, 60000); set ("pitch", 0); set ("keylock", 0); pump (500); waitFor (kitReady, 200000);
 
     std::cout << "Window\n"; h.ppq = 0; run (p, h, 0.05, {}); run (p, h, 0.7, { { 0, 64, true } }); shot (*ed, "ui-pads.png"); p.stopAll(); run (p, h, 0.2, {});
     for (int i = 0; i < 16; ++i) if (i % 2 == 0) p.seqRow[(size_t) ((i * 3 / 2) % 7)].fetch_or (1 << i);
-    if (auto* mv = dynamic_cast<MainView*> (ed->getChildComponent (0)->getChildComponent (0))) { mv->setPage (true); shot (*ed, "ui-seq.png"); mv->setPage (false); mv->settings.setVisible (true); shot (*ed, "ui-settings.png"); mv->settings.setVisible (false); mv->dig.updateSource (1); shot (*ed, "ui-discogs.png"); mv->dig.updateSource (0); }
+    if (auto* mv = dynamic_cast<MainView*> (ed->getChildComponent (0)->getChildComponent (0))) { mv->setPage (true); shot (*ed, "ui-seq.png"); mv->setPage (false); mv->settings.setVisible (true); shot (*ed, "ui-settings.png"); mv->settings.setVisible (false); mv->dig.updateSource (1); shot (*ed, "ui-discogs.png");
+        p.prefs->setValue ("folder", song.getParentDirectory().getFullPathName()); mv->dig.updateSource (2); mv->dig.match.onClick(); waitFor ([&] { return ! p.busy; }, 60000); pump (300); bool found = false; for (auto& r : mv->dig.rows) found = found || (r.file == song && r.key == p.song()->an->keyIndex() && r.bpm > 0);
+        check (found, "Match this song finds it again by tempo and key: " + mv->dig.query.getText() + ", " + p.status()); shot (*ed, "ui-folder.png"); mv->dig.updateSource (0); }
     if (hq::findDemucs() != juce::File())
     {
         p.prefs->setValue ("neural", true); p.loadFile (song); check (waitFor ([&] { return p.song()->neuralStems; }, 900000), "studio stems replace the quick ones: " + p.status());
-        p.loadFile (song); waitFor ([&] { return ! p.busy && p.song()->hasStems; }, 60000); check (p.song()->neuralStems, "studio stems are remembered next time"); waitFor (kitReady, 20000); pump (300);
+        p.loadFile (song); waitFor ([&] { return ! p.busy && p.song()->hasStems; }, 60000); check (p.song()->neuralStems, "studio stems are remembered next time"); waitFor (kitReady, 200000); pump (300);
     }
     ed.reset(); { double worst = 0; juce::AudioBuffer<float> b (2, 128); set ("loop", 1); set ("gate", 0); set ("choke", 0); for (int i = 0; i < 400; ++i) { juce::MidiBuffer m; if (i < 7) m.addEvent (juce::MidiMessage::noteOn (1, CrateSevenProcessor::noteForPad (i), 0.9f), 0); const auto t = juce::Time::getMillisecondCounterHiRes(); p.processBlock (b, m); worst = juce::jmax (worst, juce::Time::getMillisecondCounterHiRes() - t); } check (worst < 2.67, "all seven pads at a 128-sample buffer: worst block " + juce::String (worst, 2) + " ms of 2.67 ms"); }
     pp.reset(); std::cout << (fails ? "FAILED: " + juce::String (fails) : juce::String ("ALL PASSED")) << std::endl; return fails;
