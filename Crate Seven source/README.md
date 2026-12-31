@@ -77,6 +77,8 @@ Files are kept in `Documents/Crate Seven`.
 
 The built-in splitter is quick but rough, and weakest on vocals, so muted parts can still be heard faintly in the others. For studio-quality stems, run the **Studio stems** script in `Scripts` once. It adds Demucs, a free splitter that runs on your own computer. The plugin then uses it automatically: you can play straight away, and the better stems swap in when they're ready. The label next to the stem mixer shows which ones you're hearing and how far along the studio stems are. They're saved, so a record is only split once.
 
+The script also adds two extras that make it quicker. **Spleeter** (free, from Deezer) splits the whole song in seconds. It sounds much better than the quick stems, though not as clean as the studio ones, which follow. **OpenVINO** runs the studio splitter about one and a half times as fast on Intel processors. If you set up studio stems before version 1.7, run the script again to add them. The first time the plugin window opens after that, it spends about a minute getting them ready.
+
 While the plugin window is open, or after a split has finished, the splitter stays loaded for up to 15 minutes so the next song starts sooner. That uses about 800 MB of memory, once, however many copies of the plugin are open. With all four studio stems on, a pad is exactly the original song.
 
 Turn on **Extra accurate studio stems** in Settings for slightly cleaner parts that take about four times as long.

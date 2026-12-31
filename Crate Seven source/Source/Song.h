@@ -104,17 +104,17 @@ struct Song
     RecordInfo info;
     PcmPtr full;
     std::array<PcmPtr, kStems> stems;
-    bool hasStems = false, neuralStems = false, bestStems = false;
+    bool hasStems = false, neuralStems = false, bestStems = false, fastStems = false;
     std::vector<std::pair<double, double>> ready; int readyQuality = 0;      // seconds that already have better stems while the rest is still being made
     std::shared_ptr<const Analysis> an;
     std::vector<float> overview;             // peak per column
     int frames() const { return full ? full->frames() : 0; }
     double seconds() const { return frames() / kSongSR; }
-    int stemQuality (double from, double to) const    // 0 not split, 1 quick, 2 studio, 3 finest
+    int stemQuality (double from, double to) const    // 0 not split, 1 quick, 2 studio, 3 finest, 4 fast (between quick and studio)
     {
         from = juce::jmax (0.0, from); to = juce::jmin (seconds(), to);
         for (auto& r : ready) if (from >= r.first && to <= r.second) return readyQuality;
-        return hasStems ? (bestStems ? 3 : neuralStems ? 2 : 1) : 0;
+        return hasStems ? (bestStems ? 3 : neuralStems ? 2 : fastStems ? 4 : 1) : 0;
     }
 };
 using SongPtr = std::shared_ptr<const Song>;

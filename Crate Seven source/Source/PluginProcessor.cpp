@@ -379,7 +379,7 @@ void CrateSevenProcessor::splitJob (std::shared_ptr<const Song> s, int id, std::
 {
     const auto key = juce::String::toHexString ((s->info.file.getFullPathName() + juce::String (s->info.file.getSize()) + juce::String (s->frames())).hashCode64());
     const bool best = prefs->getBoolValue ("stemsBest", false), wantNeural = prefs->getBoolValue ("neural", true);
-    auto with = [s] (std::array<PcmPtr, kStems> st, bool neural, bool finest) { auto n = std::make_shared<Song> (*s); n->stems = st; n->ready.clear(); n->hasStems = true; n->neuralStems = neural; n->bestStems = finest; return n; };
+    auto with = [s] (std::array<PcmPtr, kStems> st, bool neural, bool finest) { auto n = std::make_shared<Song> (*s); n->stems = st; n->ready.clear(); n->hasStems = true; n->neuralStems = neural; n->bestStems = finest; n->fastStems = false; return n; };
     std::array<PcmPtr, kStems> st;
     // The tempo may have been corrected meanwhile, so keep the current analysis.
     auto put = [&, id] (std::shared_ptr<Song> n) { { const juce::ScopedLock l (lock); if (cancelled (id)) return; if (songPtr) n->an = songPtr->an; songPtr = n; } ++version; renderWake.signal(); };
@@ -400,6 +400,11 @@ void CrateSevenProcessor::splitJob (std::shared_ptr<const Song> s, int id, std::
             {
                 auto now = song(); while (! cancelled (id) && ! (now && now->hasStems)) { juce::Thread::sleep (30); now = song(); }      // the quick stems fill in around it
                 if (cancelled (id)) return;
+                if (which < 0)
+                {
+                    if (now->neuralStems) return;                          // it has better ones
+                    auto all = with (pieces, false, false); all->fastStems = true; if (swapIn (all)) setStatus ("The whole song is split. Making studio stems in the background."); return;
+                }
                 auto part = std::make_shared<Song> (*now); part->readyQuality = best ? 3 : 2; const auto [from, to] = first[(size_t) which];
                 part->ready.push_back ({ from / kSongSR, to / kSongSR });
                 for (size_t k = 0; k < kStems; ++k)

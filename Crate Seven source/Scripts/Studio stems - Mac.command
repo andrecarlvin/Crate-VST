@@ -19,5 +19,9 @@ NUMPY="numpy"; if [ "$(uname -m)" = "x86_64" ]; then NUMPY="numpy<2"; fi
 echo "Downloading the splitting models..."
 "$ENV/bin/python" -c "from demucs.pretrained import get_model; get_model('htdemucs'); get_model('htdemucs_ft')"
 "$ENV/bin/demucs" --help >/dev/null
+# Optional extras: without them everything still works, only slower. OpenVINO is for Intel processors.
+echo "Adding the fast splitter..."
+if [ "$(uname -m)" = "x86_64" ]; then "$ENV/bin/pip" install --no-deps "openvino<2026" || echo "OpenVINO isn't available here. Carrying on without it."; fi
+"$ENV/bin/python" "$(dirname "$0")/fast_stems.py" || echo "The fast splitter didn't download. Run this again to retry."
 echo; echo "Done. Load a record in Crate Seven and studio stems are made automatically."
 if [ -t 0 ]; then read -r -p "Press Return to close."; fi

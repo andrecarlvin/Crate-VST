@@ -9,7 +9,7 @@ namespace hq
 juce::File homeFolder();                       // where the setup script puts Demucs
 juce::File findDemucs();                       // empty if not installed
 // best = the fine-tuned models: one per stem, a little cleaner and about four times slower.
-// The frames in `first` (sorted, not touching) are split before the rest. onFirst gets each of them, by its place in the list, as soon as it is done.
+// The frames in `first` (sorted, not touching) are split before the rest. onFirst gets each of them, by its place in the list, as soon as it is done. Before them, -1 is a fast split of the whole song, if Spleeter is there.
 using Spans = std::vector<std::pair<int, int>>;
 struct Engine;                                 // the splitter, running and waiting for a song. Dropping it stops it.
 std::shared_ptr<Engine> warmUp (const juce::File& demucs, bool best);      // takes a few seconds to get ready, so call it while the song is still loading

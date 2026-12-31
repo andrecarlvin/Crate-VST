@@ -1,6 +1,6 @@
 # Crate-VST
 
-**Crate Seven 1.6.0** is a crate-digging sampler plugin. It finds or loads a song, splits it into vocals, drums, bass and music, and puts seven chops on playable pads in time with your project.
+**Crate Seven 1.7.0** is a crate-digging sampler plugin. It finds or loads a song, splits it into vocals, drums, bass and music, and puts seven chops on playable pads in time with your project.
 
 ## Install on a Mac
 
@@ -11,12 +11,10 @@
 
 How to use it, the optional studio stems and YouTube setup, and how to build it: [Crate Seven source/README.md](Crate%20Seven%20source/README.md).
 
-## New in 1.6.0
+## New in 1.7.0
 
-- **Discogs website link**: open your search on discogs.com from the plugin, filter it there, then paste the page's link back to list the same records. Links to a single record work too.
-- **Find official audio** swaps a YouTube grab for the record label's own upload of the same recording, when there is one.
-- Audio stays in 32-bit floating point inside the plugin and is saved at 24-bit. The four studio stems now add up exactly to the original song, and drums and music are separated a little more cleanly.
-- Songs from YouTube load a little faster, and the first studio pad arrives sooner when the plugin window has been open for a moment.
-- Fixes: a pad waiting for the beat no longer cuts the others off early, sequencer MIDI ends its notes, reversed loops don't click, and turning studio stems off takes effect at once.
+- A whole song is split into usable stems in seconds: a 4-minute song took about 12 seconds on a 2020 Intel MacBook Pro. Studio stems follow in the background and replace them.
+- On Intel processors, studio stems are made about one and a half times as fast, at the same quality.
+- Both need the **Studio stems** script in `Crate Seven source/Scripts`. If you ran it before 1.7.0, run it once more.
 
-Since the first upload: YouTube grab and slice, studio stem mixer with mute, solo and level, Discogs search by decade, time, beats, tempo and key for every song, tempo and key search in My folder, and tighter chops.
+Since the first upload: YouTube grab and slice, studio stem mixer with mute, solo and level, Discogs search and website links, Find official audio, time, beats, tempo and key for every song, tempo and key search in My folder, and tighter chops.

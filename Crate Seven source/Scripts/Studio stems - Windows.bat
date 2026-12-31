@@ -14,6 +14,9 @@ set "ENVDIR=%USERPROFILE%\.crate-seven\demucs-env"
 "%ENVDIR%\Scripts\python.exe" -m pip install --upgrade pip
 "%ENVDIR%\Scripts\python.exe" -m pip install demucs "torch<2.9" "torchaudio<2.9" soundfile || goto fail
 "%ENVDIR%\Scripts\demucs.exe" --help >nul || goto fail
+rem Optional extras: without them everything still works, only slower.
+"%ENVDIR%\Scripts\python.exe" -m pip install --no-deps "openvino<2026" || echo OpenVINO isn't available here. Carrying on without it.
+"%ENVDIR%\Scripts\python.exe" "%~dp0fast_stems.py" || echo The fast splitter didn't download. Run this again to retry.
 echo.
 echo Done. Load a record in Crate Seven. The first one takes longer, because the model downloads once.
 pause

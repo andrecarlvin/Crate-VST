@@ -7,7 +7,7 @@
 #include <map>
 #include <thread>
 
-static const char* userAgent = "User-Agent: CrateSeven/1.6 (audio plugin)";
+static const char* userAgent = "User-Agent: CrateSeven/1.7 (audio plugin)";
 
 juce::var Digger::getJson (const juce::URL& url, const juce::String& headers, juce::String& error, const juce::String& site)
 {
